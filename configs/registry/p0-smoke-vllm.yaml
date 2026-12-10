@@ -1,0 +1,22 @@
+# P0 smoke and calibration run (spec D, row 1): 20 MATH-500 problems in vllm.
+run_id: p0-smoke-vllm
+spec_row: "1"
+method: cot
+backend: vllm
+model:
+  id: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+  revision: 916b56a44061fd5cd7d6a8fb632557ed4f724f60
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: math500
+  limit: 20
+  subset_seed: 0
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_new_tokens: 16384
+  n_samples: 1
+  seeds: [0]
+prompt_template_id: r1-math-v1
+notes: Measure throughput, peak memory, mean trace length and truncation rate.
