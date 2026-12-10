@@ -30,3 +30,6 @@ slurm-*.err
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local session notes
+/HANDOFF.md
