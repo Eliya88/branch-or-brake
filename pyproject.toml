@@ -42,6 +42,7 @@ packages = ["src/bob"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["network: downloads datasets or tokenizers from the Hugging Face Hub"]
 
 [tool.ruff]
 line-length = 100

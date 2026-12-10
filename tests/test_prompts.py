@@ -1,0 +1,42 @@
+"""T8: prompt format and tokenizer facts (spec B.7, C.7)."""
+
+import pytest
+
+from bob.data.prompts import render_prompt
+
+MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+REVISION = "916b56a44061fd5cd7d6a8fb632557ed4f724f60"
+
+BOS, EOS, USER, ASSISTANT, THINK, END_THINK = 151646, 151643, 151644, 151645, 151648, 151649
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
+
+
+@pytest.mark.network
+def test_special_token_ids(tokenizer):
+    assert tokenizer.bos_token_id == BOS
+    assert tokenizer.eos_token_id == EOS
+    ids = tokenizer.convert_tokens_to_ids(["<｜User｜>", "<｜Assistant｜>", "<think>", "</think>"])
+    assert ids == [USER, ASSISTANT, THINK, END_THINK]
+
+
+@pytest.mark.network
+def test_prompt_format(tokenizer):
+    text = render_prompt(tokenizer, "r1-math-v1", "What is 1+1?")
+    assert text.startswith("<｜begin▁of▁sentence｜><｜User｜>What is 1+1?\n")
+    assert text.endswith("within \\boxed{}.<｜Assistant｜><think>\n")
+    assert text.count("<think>") == 1
+    ids = tokenizer.encode(text, add_special_tokens=True)
+    assert ids[:2] == [BOS, USER]
+    assert ids.count(BOS) == 1
+    assert ids[-2:] == [THINK, tokenizer.encode("\n", add_special_tokens=False)[0]]
+
+
+@pytest.mark.network
+def test_think_tags_survive_skip_special_tokens(tokenizer):
+    assert tokenizer.decode([THINK, END_THINK], skip_special_tokens=True) == "<think></think>"
