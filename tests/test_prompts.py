@@ -2,7 +2,7 @@
 
 import pytest
 
-from bob.data.prompts import render_prompt
+from bob.data.prompts import prompt_token_ids, render_prompt
 
 MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
 REVISION = "916b56a44061fd5cd7d6a8fb632557ed4f724f60"
@@ -40,3 +40,12 @@ def test_prompt_format(tokenizer):
 @pytest.mark.network
 def test_think_tags_survive_skip_special_tokens(tokenizer):
     assert tokenizer.decode([THINK, END_THINK], skip_special_tokens=True) == "<think></think>"
+
+
+@pytest.mark.network
+def test_prompt_token_ids_match_vllm_job(tokenizer):
+    # The GPU check job (Dec 10) saw these ends from vLLM's own chat rendering.
+    ids = prompt_token_ids(tokenizer, "r1-math-v1", "What is 17 * 23?")
+    assert ids[:2] == [BOS, USER]
+    assert ids[-3:] == [ASSISTANT, THINK, 198]
+    assert ids.count(BOS) == 1

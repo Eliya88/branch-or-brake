@@ -18,6 +18,11 @@ set -euo pipefail
 export HF_HOME="${BOB_STORAGE}/hf"
 export BOB_RUNS_DIR="${BOB_STORAGE}/runs"
 export UV_CACHE_DIR="${BOB_STORAGE}/uv-cache"
+# Jobs read weights and datasets from the cache only, so they always get the pinned
+# revisions and never wait on the network. Download new ones from a login or CPU node
+# first, or submit with HF_HUB_OFFLINE=0.
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-${HF_HUB_OFFLINE}}"
 mkdir -p "${HF_HOME}" "${BOB_RUNS_DIR}"
 
 if [[ -n "${BOB_SETUP:-}" ]]; then
