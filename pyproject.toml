@@ -8,6 +8,7 @@ authors = [{ name = "Eliya Ohayon" }, { name = "Omer Dweck" }]
 # CPU-side dependencies: loaders, grading, replay, analysis, tokenizer tests.
 dependencies = [
     "datasets",
+    "jinja2>=3.1.6",
     "math-verify[antlr4_13_2]",
     "matplotlib",
     "numpy",

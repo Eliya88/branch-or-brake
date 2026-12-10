@@ -243,6 +243,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "datasets" },
+    { name = "jinja2" },
     { name = "math-verify", extra = ["antlr4-13-2"] },
     { name = "matplotlib" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
@@ -277,6 +278,7 @@ dev = [
 requires-dist = [
     { name = "accelerate", marker = "extra == 'gpu'" },
     { name = "datasets" },
+    { name = "jinja2", specifier = ">=3.1.6" },
     { name = "math-verify", extras = ["antlr4-13-2"] },
     { name = "matplotlib" },
     { name = "numpy" },
