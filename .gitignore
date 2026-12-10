@@ -25,6 +25,9 @@ dist/
 slurm-*.out
 slurm-*.err
 
+# Cluster-specific Slurm settings (paths, partitions, accounts)
+/slurm/site.env
+
 # Editors and OS
 .vscode/
 .idea/
