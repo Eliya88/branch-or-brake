@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Secrets (HF token for gated GPQA lives in the environment, never in the repo)
+.env
+*.env
+
+# Experiment outputs live on cluster storage, not in git
+/runs/
+/results/
+/logs/
+/data/
+*.parquet
+*.npz
+*.pt
+*.safetensors
+slurm-*.out
+slurm-*.err
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
