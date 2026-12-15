@@ -62,9 +62,14 @@ def generation_record(
     text: str,
     gen_s: float | None = None,
     peak_alloc_bytes: int | None = None,
+    token_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """The line a backend emits for one finished sequence."""
-    return {
+    """The line a backend emits for one finished sequence.
+
+    `token_ids` (the generated ids) are kept when given, so the trace can be annotated
+    later without re-tokenizing its text.
+    """
+    rec = {
         "problem_id": req.problem.problem_id,
         "seed": req.seed,
         "sample_idx": req.sample_idx,
@@ -80,6 +85,10 @@ def generation_record(
         "peak_alloc_bytes": peak_alloc_bytes,
         "text": text,
     }
+    if token_ids is not None:
+        rec["prompt_ids"] = list(req.prompt_ids)
+        rec["token_ids"] = list(token_ids)
+    return rec
 
 
 def record_key(rec: dict[str, Any]) -> tuple[str, int, int]:
@@ -215,6 +224,7 @@ def run(
     overrides: dict[str, Any] | None = None,
     stop_after_s: float | None = None,
     grader_workers: int = 4,
+    shard: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Generate whatever is missing in `run_dir`, then grade and summarize everything.
 
@@ -236,6 +246,7 @@ def run(
             "overrides": overrides or {},
             "problem_list_hash": problem_list_hash(problems),
             "n_problems": len(problems),
+            "shard": shard,
             "sessions": [],
             "status": "running",
         }

@@ -1,0 +1,22 @@
+# P2 MATH-500 log (spec D row 3): 500 problems x 8 samples, vanilla CoT in vLLM.
+# Samples 0-3 of each problem are annotated. All 8 feed Majority@N.
+run_id: p2-math500-gen
+spec_row: "3"
+method: cot
+backend: vllm
+model:
+  id: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+  revision: 916b56a44061fd5cd7d6a8fb632557ed4f724f60
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: math500
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_new_tokens: 16384
+  n_samples: 8
+  seeds: [0]
+prompt_template_id: r1-math-v1
+shards: 8
+notes: Report the truncation rate. Raise the cap if it exceeds 2% (spec C).

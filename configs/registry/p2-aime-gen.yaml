@@ -1,0 +1,22 @@
+# P2 AIME log (spec D row 4): AIME 2024 + 2025 (60 problems) x 16 samples, 32k cap.
+# Samples 0-7 of each problem are annotated.
+run_id: p2-aime-gen
+spec_row: "4"
+method: cot
+backend: vllm
+model:
+  id: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+  revision: 916b56a44061fd5cd7d6a8fb632557ed4f724f60
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: aime
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_new_tokens: 32768
+  n_samples: 16
+  seeds: [0]
+prompt_template_id: r1-math-v1
+shards: 6
+notes: Long traces. Keep each shard under 4 hours (spec risk table).

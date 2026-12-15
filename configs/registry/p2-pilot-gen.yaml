@@ -1,0 +1,22 @@
+# P2 pilot log (spec D row 2): 300 MATH-train problems (60 per level, no MATH-500 text
+# overlap) x 4 samples, vanilla CoT in vLLM. Annotated in full with both probe wordings.
+run_id: p2-pilot-gen
+spec_row: "2"
+method: cot
+backend: vllm
+model:
+  id: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+  revision: 916b56a44061fd5cd7d6a8fb632557ed4f724f60
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: pilot
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_new_tokens: 16384
+  n_samples: 4
+  seeds: [0]
+prompt_template_id: r1-math-v1
+shards: 4
+notes: Threshold tuning and signal analysis use these logs only (FREEZE-1).

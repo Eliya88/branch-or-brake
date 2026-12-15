@@ -140,11 +140,23 @@ def _aime_sort_key(problem_id: str) -> tuple[int, int, int]:
     return int(year), len(part), int(number)
 
 
+def load_pilot() -> list[Problem]:
+    """The P2 pilot: 60 MATH-train problems per level, none with a MATH-500 question text."""
+    return sample_pilot(load_math_train(), per_level=60, seed=0, exclude=load_math500())
+
+
+def load_aime() -> list[Problem]:
+    """AIME 2024 and 2025 together (60 problems)."""
+    return load_aime2024() + load_aime2025()
+
+
 LOADERS = {
     "math500": load_math500,
     "math_train": load_math_train,
     "aime2024": load_aime2024,
     "aime2025": load_aime2025,
+    "aime": load_aime,
+    "pilot": load_pilot,
 }
 
 
