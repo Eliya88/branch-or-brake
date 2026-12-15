@@ -85,6 +85,9 @@ def write_trace(out: Path, name: str, ann) -> None:
 # which only runs at the end of an unfinished trace). Kept here so this module imports
 # without torch. tests/test_engine.py checks the two lists agree.
 PROBE_TEMPLATES = ("deer", "dynasor")
+# Spec P2 (D rows 3-4): annotate 4 of 8 MATH-500 samples and 8 of 16 AIME samples.
+# The pilot (and anything else) annotates every sample.
+ANNOT_SAMPLES = {"math500": 4, "aime": 8}
 
 
 def annotation_shard(name: str, n_shards: int) -> int:
@@ -101,6 +104,15 @@ def parse_templates(text: str | None, dataset: str) -> tuple[str, ...]:
     if not names or bad or len(set(names)) != len(names):
         raise SystemExit(f"bad --templates {text!r}, choose from deer, dynasor")
     return names
+
+
+def resolve_samples_per_problem(value: int | None, dataset: str) -> int | None:
+    """None picks the spec default for the dataset, None after that means all samples."""
+    if value is None:
+        return ANNOT_SAMPLES.get(dataset)
+    if value < 1:
+        raise SystemExit("--samples-per-problem must be at least 1")
+    return value
 
 
 def _sanitize(obj):
@@ -120,7 +132,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--gen-run-id", required=True)
     ap.add_argument("--tag", default=DEFAULT_TAG)
-    ap.add_argument("--samples-per-problem", type=int)
+    ap.add_argument(
+        "--samples-per-problem",
+        type=int,
+        help="annotate samples 0..N-1 of each problem (default: 4 on math500, 8 on aime, else all)",
+    )
     ap.add_argument("--shards", type=int, default=1)
     ap.add_argument("--shard", type=int, help="default: SLURM_ARRAY_TASK_ID, or 0 if unset")
     ap.add_argument(
@@ -153,6 +169,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     started = time.time()
     cfg = load_registry_entry(args.gen_run_id)
     templates = parse_templates(args.templates, cfg.dataset.name)
+    args.samples_per_problem = resolve_samples_per_problem(
+        args.samples_per_problem, cfg.dataset.name
+    )
     if args.shards < 1:
         raise SystemExit("--shards must be at least 1")
     shard = args.shard

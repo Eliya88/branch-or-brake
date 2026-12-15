@@ -13,6 +13,7 @@ from bob.orchestration.annotate_run import (
     _sanitize,
     annotation_shard,
     parse_templates,
+    resolve_samples_per_problem,
     select_traces,
     trace_name,
     write_trace,
@@ -212,3 +213,12 @@ def test_split_answer_counter():
     assert split_answer(r"x</think> so \boxed{1} and \boxed{-2}")
     assert not split_answer(r"x</think> \boxed{3}. Final: \boxed{3}")
     assert not split_answer(r"\boxed{1} \boxed{2} no think close")
+
+
+def test_resolve_samples_per_problem():
+    assert resolve_samples_per_problem(None, "math500") == 4
+    assert resolve_samples_per_problem(None, "aime") == 8
+    assert resolve_samples_per_problem(None, "pilot") is None
+    assert resolve_samples_per_problem(2, "aime") == 2
+    with pytest.raises(SystemExit):
+        resolve_samples_per_problem(0, "math500")

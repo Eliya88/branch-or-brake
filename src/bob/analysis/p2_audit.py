@@ -4,7 +4,8 @@
 
 1. Coverage and schema: every trace the annotation should cover (per the shard manifests'
    `samples_per_problem`) has a .json and .npz that pass `validate_trace`. Exit gate:
-   at least 98% annotated and no schema error.
+   at least 98% annotated, no schema error, and the merged P-Gen summary (written by
+   `generate --merge`) reports no missing generation.
 2. Probe labels: every logged probe answer is graded against the gold answer and written
    to `<tag>/labels/probe_labels.jsonl`. This table lives apart from the annotation logs,
    so the controller and the replay code never read correctness (T6, spec "labels table").
@@ -165,6 +166,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             errors[name] = errs
         annotated.append((t, data))
     coverage = len(annotated) / len(expected) if expected else 0.0
+    # Coverage only counts traces that exist. The merged P-Gen summary says whether
+    # generation itself is complete (`generate --merge` writes it).
+    gen_summary = root / "summary.json"
+    gen_missing = (
+        json.loads(gen_summary.read_text(encoding="utf-8")).get("n_missing")
+        if gen_summary.exists()
+        else None
+    )
 
     samples = [
         s for d in sorted(root.glob("shard-*")) for s in runinfo.read_jsonl(d / "samples.jsonl")
@@ -192,7 +201,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         tmp.replace(out_dir / "probe_labels.jsonl")
         label_stats = {
             "n_probes": len(rows),
-            "probe_accuracy": sum(r.correct for r in results) / len(results),
+            "probe_accuracy": sum(r.correct for r in results) / len(results) if results else None,
         }
 
     report = {
@@ -203,14 +212,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         "coverage": coverage,
         "n_schema_errors": len(errors),
         "schema_errors": dict(list(errors.items())[:50]),
-        "gate_passed": coverage >= GATE and not errors,
+        "gen_n_missing": gen_missing,
+        "gate_passed": coverage >= GATE and not errors and gen_missing == 0,
         "n_samples": len(samples),
         "split_final_answers": n_split,
         "split_final_answers_graded_wrong": split_wrong,
         "probe_labels": label_stats,
     }
     runinfo.write_json(out_dir / "p2_audit.json", report)
-    keys = ("n_expected", "n_annotated", "coverage", "n_schema_errors", "gate_passed")
+    keys = (
+        "n_expected",
+        "n_annotated",
+        "coverage",
+        "n_schema_errors",
+        "gen_n_missing",
+        "gate_passed",
+    )
     print({k: report[k] for k in keys})
     print("split final answers:", n_split, "of", len(samples), "| probe labels:", label_stats)
 
