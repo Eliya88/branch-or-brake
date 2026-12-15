@@ -177,15 +177,18 @@ class OnlineEngine:
             toks = [
                 sample_token(r.logits, cfg.temperature, cfg.top_p, cfg.top_k, r.gen) for r in rows
             ]
-            stats = token_stats(torch.stack([r.logits for r in rows]), torch.tensor(toks))
+            stats = token_stats(
+                torch.stack([r.logits for r in rows]), torch.tensor(toks, device=self.rt.device)
+            )
+            ent, conf = stats["entropy"].tolist(), stats["conf"].tolist()
             out = self.rt.decode_step(batch, toks)
             logits = self.rt.logits(out.hidden[:, -1])
             hid = out.captured[cfg.drift_layer][:, -1].float()
             fired: list[tuple[int, Any]] = []
             for i, (r, t) in enumerate(zip(rows, toks, strict=True)):
                 r.ids.append(t)
-                r.entropy.append(float(stats["entropy"][i]))
-                r.conf.append(float(stats["conf"][i]))
+                r.entropy.append(ent[i])
+                r.conf.append(conf[i])
                 r.hidden.append(hid[i])
                 r.logits = logits[i]
                 for cp in r.detector.push(r.detok.push(t)):
