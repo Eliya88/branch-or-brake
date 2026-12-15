@@ -273,6 +273,12 @@ def test_annotation_shapes_and_drift(rt, tokenizer):
             prev, first = c["position"], False
         else:
             assert c["segment_tokens"] == min(16, c["position"])
+    # The P2 audit's schema check accepts it, and catches a broken one.
+    from bob.analysis.p2_audit import validate_trace
+
+    data = {"meta": a.meta, "checkpoints": a.checkpoints}
+    assert validate_trace(data, arr) == []
+    assert validate_trace(data, {**arr, "entropy": arr["entropy"][:-1]})
     # Logprob of generated token 0 equals the prompt's last-position distribution.
     ref = reference_last_logits(rt.model, p).clone()
     ref[REAL_VOCAB:] = float("-inf")

@@ -203,3 +203,12 @@ def test_samples_file_has_no_token_ids(tmp_path, fake_vllm):
     assert all("token_ids" in g for g in gens)
     assert not any("token_ids" in s or "prompt_ids" in s for s in samples)
     assert not (tmp_path / "samples.jsonl.tmp").exists()
+
+
+def test_split_answer_counter():
+    from bob.analysis.p2_audit import boxes, split_answer
+
+    assert boxes(r"a \boxed{1} b \boxed{\frac{1}{2}}") == ["1", r"\frac{1}{2}"]
+    assert split_answer(r"x</think> so \boxed{1} and \boxed{-2}")
+    assert not split_answer(r"x</think> \boxed{3}. Final: \boxed{3}")
+    assert not split_answer(r"\boxed{1} \boxed{2} no think close")
