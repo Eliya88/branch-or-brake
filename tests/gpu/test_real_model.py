@@ -108,17 +108,28 @@ def test_t5_online_vs_replay(rt, tok, questions, use_drift):
     ]
     online = eng.run(reqs, policy=params)
     ann = Annotator(rt, tok, [EOS], AnnotatorConfig())
-    mismatched = []
+    # Decisions must match exactly. Probe token counts may drift by a few tokens:
+    # online probes run batched with other rows, the annotator in its own micro-batches,
+    # and bf16 greedy decoding diverges with batch composition (see T11).
+    keys = ("stop_reason", "g_reason", "g_final", "answer")
+    mismatched, probe_gaps = [], []
+    probe_on = probe_rep = 0
     for req, on in zip(reqs, online, strict=True):
         a = ann.annotate(req.prompt_ids, on["gen_ids"], {"problem_id": req.problem_id})
         det = [c["position"] for c in a.checkpoints if c["is_detector"]]
         assert [c["position"] for c in on["checkpoints"]] == det[: len(on["checkpoints"])]
         rep = replay(a.meta, a.checkpoints, params, drift_layer=21, max_new_tokens=max_new)
-        keys = ("stop_reason", "g_reason", "g_probe", "g_final", "answer")
         if any(rep[k] != on[k] for k in keys):
-            mismatched.append({k: (on[k], rep[k]) for k in keys})
-    print(f"T5 (drift={use_drift}) mismatches {len(mismatched)}/{len(reqs)}:", mismatched)
+            mismatched.append({k: (on[k], rep[k]) for k in (*keys, "g_probe")})
+        probe_on += on["g_probe"]
+        probe_rep += rep["g_probe"]
+        if rep["g_probe"] != on["g_probe"]:
+            probe_gaps.append((on["g_probe"], rep["g_probe"]))
+    print(f"T5 (drift={use_drift}) decision mismatches {len(mismatched)}/{len(reqs)}:", mismatched)
+    print(f"T5 (drift={use_drift}) g_probe online {probe_on} replay {probe_rep} gaps:", probe_gaps)
     assert len(mismatched) <= len(reqs) // 10, mismatched
+    assert abs(probe_on - probe_rep) <= 0.05 * max(probe_on, 1), (probe_on, probe_rep)
+    assert all(abs(o - r) <= max(4, 0.15 * o) for o, r in probe_gaps), probe_gaps
 
 
 def test_t11_bf16_divergence_is_reported(rt, tok, questions):
