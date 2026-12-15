@@ -12,11 +12,10 @@ _To be written._
 
 | Path | Contents |
 |---|---|
-| `src/bob/` | Package, one subpackage per module in `docs/spec.md` section B.3 |
+| `src/bob/` | Package, one subpackage per module |
 | `configs/registry/` | One YAML entry per experiment run |
 | `slurm/` | Cluster job templates |
-| `tests/` | Invariant and correctness tests T1–T11 (`docs/spec.md` section B.7) |
-| `docs/spec.md` | Execution plan and architecture specification |
+| `tests/` | Invariant and correctness tests T1–T11 |
 
 ## Install
 
