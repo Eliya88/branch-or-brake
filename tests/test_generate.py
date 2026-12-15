@@ -9,7 +9,14 @@ import numpy as np
 import pytest
 from test_smoke import CFG, PROBLEMS, FakeBackend, fake_prompt_ids
 
-from bob.orchestration.annotate_run import select_traces, trace_name, write_trace
+from bob.orchestration.annotate_run import (
+    _sanitize,
+    annotation_shard,
+    parse_templates,
+    select_traces,
+    trace_name,
+    write_trace,
+)
 from bob.orchestration.generate import merge, shard_dir, shard_problems
 from bob.orchestration.registry import load_registry_entry, parse_run
 from bob.orchestration.smoke import build_requests, run
@@ -161,3 +168,38 @@ def test_pilot_and_aime_loaders():
     assert not overlapping_ids(pilot, load_math500())
     assert [p.problem_id for p in load("pilot")] == [p.problem_id for p in pilot]
     assert len(load("aime")) == 60
+
+
+def test_annotation_shard_is_stable():
+    names = [f"p{i}__s0_k{k}" for i in range(50) for k in range(4)]
+    shards = {n: annotation_shard(n, 4) for n in names}
+    assert set(shards.values()) == {0, 1, 2, 3}
+    assert all(annotation_shard(n, 4) == shards[n] for n in reversed(names))
+
+
+def test_parse_templates():
+    assert parse_templates(None, "pilot") == ("deer", "dynasor")
+    assert parse_templates(None, "math500") == ("deer",)
+    assert parse_templates(" deer , dynasor", "aime") == ("deer", "dynasor")
+    for bad in ("deer,foo", "forced", "", "deer,deer"):
+        with pytest.raises(SystemExit):
+            parse_templates(bad, "math500")
+
+
+def test_sanitize_makes_strict_json():
+    obj = _sanitize({"a": float("nan"), "b": [np.float32(2.0), float("inf")], "c": (1, None)})
+    assert obj == {"a": None, "b": [2.0, None], "c": [1, None]}
+    json.dumps(obj, allow_nan=False)
+
+
+def test_samples_file_has_no_token_ids(tmp_path, fake_vllm):
+    cfg = parse_run({**CFG, "backend": "vllm"})
+    backend = VLLMBackend(cfg, chunk_size=4)
+    backend.llm = FakeLLM()
+    backend.load = lambda reqs: {}
+    run(cfg, backend, PROBLEMS, fake_prompt_ids, run_dir=tmp_path, grader_workers=1)
+    gens = [json.loads(x) for x in (tmp_path / "generations.jsonl").read_text("utf-8").splitlines()]
+    samples = [json.loads(x) for x in (tmp_path / "samples.jsonl").read_text("utf-8").splitlines()]
+    assert all("token_ids" in g for g in gens)
+    assert not any("token_ids" in s or "prompt_ids" in s for s in samples)
+    assert not (tmp_path / "samples.jsonl.tmp").exists()

@@ -43,6 +43,7 @@ class ProbeTemplate:
     text: str
     opens_brace: bool
     max_tokens: int
+    checks_think_close: bool = True  # run a few tokens past `}` to see if `</think>` follows
 
 
 TEMPLATES = {
@@ -53,7 +54,10 @@ TEMPLATES = {
         True,
         32,
     ),
-    "forced": ProbeTemplate("forced", "</think>\n\n**Final Answer**\n\\boxed{", True, 32),
+    # The forced answer already closes the reasoning, so it stops at `}`.
+    "forced": ProbeTemplate(
+        "forced", "</think>\n\n**Final Answer**\n\\boxed{", True, 32, checks_think_close=False
+    ),
 }
 
 # Dynasor-style hedge check on the probe answer (to confirm on the pilot).
@@ -142,6 +146,7 @@ class _Row:
     answer_tokens: int = 0
     closed: bool = False
     extra: int = 0
+    last: int = 0
 
     def text(self) -> str:
         return self.prefix + "".join(self.pieces)
@@ -201,34 +206,32 @@ class Prober:
         out = self.rt.extend(pb, [tpl_ids] * len(rows))
         logits = self.rt.logits(out.hidden[:, -1])
         prefix = "{" if tpl.opens_brace else ""
+        extra = self.extra_after_close if tpl.checks_think_close else 0
         states = [_Row([], [], IncrementalDetokenizer(self.tok), prefix) for _ in range(len(rows))]
-        active = list(range(len(rows)))
-        for _ in range(tpl.max_tokens):
+        # Finished rows stay in the batch and are fed their last token, whose output is
+        # ignored. Dropping them would copy every layer's cache each time a row finishes.
+        for step in range(tpl.max_tokens):
             probs = torch.softmax(logits, dim=-1)
             toks = torch.argmax(logits, dim=-1).tolist()
-            still = []
             feed = []
-            for j, row_idx in enumerate(active):
-                st = states[row_idx]
+            for j, st in enumerate(states):
+                if st.done:
+                    feed.append(st.last)
+                    continue
                 tok = toks[j]
                 st.pieces.append(st.detok.push(tok))
                 st.probs.append(float(probs[j, tok]))
-                if self._finished(st, tok):
-                    st.done = True
-                else:
-                    still.append(j)
-                    feed.append(tok)
-            if not still:
+                st.last = tok
+                st.done = self._finished(st, tok, extra)
+                feed.append(tok)
+            if all(st.done for st in states) or step == tpl.max_tokens - 1:
                 break
-            if len(still) < len(active):
-                self.rt.select(pb, still)
-                active = [active[j] for j in still]
             out = self.rt.decode_step(pb, feed)
             logits = self.rt.logits(out.hidden[:, -1])
         results = [self._result(tpl, st, len(tpl_ids)) for st in states]
         return results, eat_values
 
-    def _finished(self, st: _Row, tok: int) -> bool:
+    def _finished(self, st: _Row, tok: int, extra_after_close: int) -> bool:
         if tok in self.eos_ids:
             if not st.closed:
                 st.answer_tokens = len(st.pieces)
@@ -242,10 +245,10 @@ class Prober:
             if rewrap_probe_answer(text) is not None:
                 st.closed = True
                 st.answer_tokens = len(st.pieces)
-                return self.extra_after_close == 0
+                return extra_after_close == 0
             return False
         st.extra += 1
-        return THINK_CLOSE in _after_answer(text) or st.extra >= self.extra_after_close
+        return THINK_CLOSE in _after_answer(text) or st.extra >= extra_after_close
 
     def _result(self, tpl: ProbeTemplate, st: _Row, prompt_tokens: int) -> ProbeResult:
         text = st.text()

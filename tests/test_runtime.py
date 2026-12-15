@@ -164,6 +164,32 @@ def test_select_and_compact(rt, model):
     assert torch.allclose(logits[1], reference_last_logits(model, [*prompts[1], 2]), atol=ATOL)
 
 
+def test_long_prefill_allocates_exact_length(rt):
+    # The first 256-token chunk allocates 512 columns. Without the exact reservation the
+    # later chunks would grow the buffer to 768.
+    prompt = rand_ids(600, 40)
+    batch = rt.new_batch()
+    rt.prefill(batch, [prompt], chunk=256, reserve=5)
+    assert all(layer._k.shape[2] == 605 for layer in batch._layers())
+    plain = rt.new_batch()
+    rt.prefill(plain, [prompt], chunk=256)
+    assert all(layer._k.shape[2] == 600 for layer in plain._layers())
+
+
+def test_compact_keeps_reserved_columns(rt, model):
+    a, b = rand_ids(30, 41), rand_ids(10, 42)
+    batch = rt.new_batch()
+    rt.prefill(batch, [a, b])
+    probe = rt.copy_prefixes(batch, [0, 1], [30, 10], reserve=8)
+    rt.select(probe, [1])  # the long row goes, 20 pad columns are dropped
+    caps = {layer._k.shape[2] for layer in probe._layers()}
+    assert caps == {18} and probe.width == 10
+    buffers = [layer._k for layer in probe._layers()]
+    out = rt.decode_step(probe, [7])
+    assert all(layer._k is buf for layer, buf in zip(probe._layers(), buffers, strict=True))
+    assert torch.allclose(last_logits(rt, out)[0], reference_last_logits(model, [*b, 7]), atol=ATOL)
+
+
 def test_capture_layers(rt, model):
     prompt = rand_ids(9, 30)
     batch = rt.new_batch()

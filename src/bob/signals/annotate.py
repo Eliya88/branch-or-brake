@@ -21,6 +21,7 @@ segment that contains t.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -75,6 +76,11 @@ def _group_conf_prefix(conf: np.ndarray, window: int) -> np.ndarray:
         running = np.minimum.accumulate(win)
         out[window:] = running
     return out
+
+
+def _finite(x: float | None) -> float | None:
+    """NaN (no previous segment) becomes None, so the JSON logs stay strict."""
+    return None if x is None or math.isnan(x) else float(x)
 
 
 def _micro_batches(lengths: Sequence[int], per_row_extra: int, budget: int) -> list[list[int]]:
@@ -216,9 +222,12 @@ class Annotator:
                 d = drifts_from_sums(dsums[:, li], dcounts)
                 drift_by_layer[layer] = dict(zip(det_positions, d, strict=True))
         records = []
-        prev = 0
+        prev_det = 0
         for idx, p in enumerate(positions):
             cp = by_pos.get(p)
+            # A detector checkpoint's segment runs from the previous detector checkpoint
+            # (as online and for drift). A grid-only point covers the last `grid` tokens.
+            start = prev_det if cp is not None else max(0, p - cfg.grid)
             records.append(
                 {
                     "checkpoint_idx": idx,
@@ -228,17 +237,18 @@ class Annotator:
                     "trigger_text": cp.trigger_text if cp else "",
                     "is_detector": cp is not None,
                     "is_grid": p in grid,
-                    "segment_tokens": p - prev,
-                    "entropy": segment_summary(ent_np[prev:p]),
+                    "segment_tokens": p - start,
+                    "entropy": segment_summary(ent_np[start:p]),
                     "group_conf": float(gconf[p]),
-                    "drift": {str(layer): drift_by_layer[layer][p] for layer in layers}
+                    "drift": {str(layer): _finite(drift_by_layer[layer][p]) for layer in layers}
                     if cp is not None
                     else None,
                     "probes": probes[p],
                     "eat": eat.get(p),
                 }
             )
-            prev = p
+            if cp is not None:
+                prev_det = p
 
         out_meta = {
             **(meta or {}),

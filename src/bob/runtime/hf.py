@@ -264,8 +264,9 @@ class Runtime:
         Each prompt runs on its own, in chunks of `chunk` tokens, so no padding token is
         ever fed through the model (a fully masked query can produce NaN that would then
         leak through zero attention weights). `on_chunk(i, start, out)` sees chunk
-        `[start, start + q)` of prompt i. `reserve` preallocates room for that many more
-        tokens when the batch starts empty.
+        `[start, start + q)` of prompt i. Each prompt's cache is allocated at its exact
+        length plus `reserve` more tokens after the first chunk, so a long prompt does not
+        leave the 1.5x growth slack of `BufferLayer.update` behind.
         """
         if not prompts or any(len(p) == 0 for p in prompts):
             raise ValueError("prompts must be non-empty")
@@ -278,7 +279,7 @@ class Runtime:
             for start in range(0, ids.shape[1], chunk):
                 piece = ids[:, start : start + chunk]
                 out = self._forward(new, piece, torch.ones_like(piece, dtype=torch.bool))
-                if start == 0 and reserve:
+                if start == 0 and (reserve or ids.shape[1] > chunk):
                     for layer in new._layers():
                         layer.reserve(ids.shape[1] + reserve)
                 if on_chunk is not None:
@@ -369,7 +370,8 @@ class Runtime:
 
     @torch.inference_mode()
     def compact(self, batch: SeqBatch) -> None:
-        """Drop leading columns that are padding in every row."""
+        """Drop leading columns that are padding in every row. Free columns reserved on
+        the right are kept, so the next step does not have to grow the buffers."""
         if batch.size == 0:
             return
         n = min(batch.pad)
@@ -377,8 +379,8 @@ class Runtime:
             return
         for layer in batch._layers():
             w = layer.length
-            layer._k = layer._k[:, :, n:w].contiguous()
-            layer._v = layer._v[:, :, n:w].contiguous()
+            layer._k = layer._k[:, :, n:].contiguous()
+            layer._v = layer._v[:, :, n:].contiguous()
             layer.length = w - n
             layer._sync()
         batch.pad = [p - n for p in batch.pad]

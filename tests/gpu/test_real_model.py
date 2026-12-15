@@ -1,12 +1,14 @@
-"""T1, T2 and T5 on the real model in bf16 (spec C.4). Run on a cluster GPU:
+"""T1, T2, T5 and T11 on the real model in bf16 (spec C.4, Gate G1). Run on a cluster GPU:
 
-    slurm/submit.sh -- python -m pytest -q -m gpu tests/gpu
+    slurm/submit.sh -- python -m pytest -q -s -m gpu tests/gpu
 
+T1 and T5 use the first 20 problems of a fixed MATH-500 subset (P0 cached MATH-500).
 Every test here also passes on the tiny CPU model (tests/test_engine.py). On the real
 model, bf16 kernels are deterministic for a fixed batch shape, so T1 and T2 compare
-exactly. T5 compares online decisions with replay of the annotation, whose probes run in
-different batch shapes, so a small number of flipped probe answers is tolerated and
-reported.
+exactly. T5 compares online decisions with replay of the annotation, whose forwards run in
+other shapes, so up to 10% flipped traces are tolerated and every mismatch is printed.
+T11 in bf16 reports the median token at which a root trace decoded alone and decoded next
+to other rows first differ (spec: document it, fp32 equality is the CPU test).
 """
 
 import os
@@ -34,11 +36,7 @@ EOS = 151643
 
 pytestmark = pytest.mark.gpu
 
-QUESTIONS = [
-    "What is the remainder when 2^10 is divided by 7?",
-    "Find the sum of all positive divisors of 36.",
-    "If 3x + 5 = 20, what is x?",
-]
+N_PROBLEMS = int(os.environ.get("BOB_GPU_N_PROBLEMS", "20"))
 
 
 @pytest.fixture(scope="module")
@@ -53,12 +51,19 @@ def rt(tok):
     )
 
 
-def prompts(tok):
-    return [prompt_token_ids(tok, "r1-math-v1", q) for q in QUESTIONS]
+@pytest.fixture(scope="module")
+def questions():
+    from bob.data.loaders import load, select
+
+    return [p.question for p in select(load("math500"), N_PROBLEMS, seed=0)]
 
 
-def test_t2_probe_restores_state_exactly(rt, tok):
-    ids = prompts(tok)[0]
+def prompts(tok, questions):
+    return [prompt_token_ids(tok, "r1-math-v1", q) for q in questions]
+
+
+def test_t2_probe_restores_state_exactly(rt, tok, questions):
+    ids = prompts(tok, questions)[0]
     batch = rt.new_batch()
     rt.prefill(batch, [ids], reserve=600)
     rng = random.Random(0)
@@ -75,26 +80,32 @@ def test_t2_probe_restores_state_exactly(rt, tok):
     assert torch.equal(ref, got)
 
 
-def _greedy(rt, tok, probe_all):
+def _greedy(rt, tok, questions, probe_all):
     cfg = OnlineConfig(temperature=0.0, max_new_tokens=600, drift_layer=21, probe_all=probe_all)
     eng = OnlineEngine(rt, tok, [EOS], cfg)
-    reqs = [OnlineRequest(f"q{i}", 0, 0, i, tuple(p)) for i, p in enumerate(prompts(tok))]
+    reqs = [
+        OnlineRequest(f"q{i}", 0, 0, i, tuple(p)) for i, p in enumerate(prompts(tok, questions))
+    ]
     return eng.run(reqs, policy=None)
 
 
-def test_t1_probes_do_not_change_decoding(rt, tok):
-    plain = _greedy(rt, tok, False)
-    probed = _greedy(rt, tok, True)
+def test_t1_probes_do_not_change_decoding(rt, tok, questions):
+    plain = _greedy(rt, tok, questions, False)
+    probed = _greedy(rt, tok, questions, True)
     for a, b in zip(plain, probed, strict=True):
         assert a["gen_ids"] == b["gen_ids"]
     assert sum(c["probe"] is not None for r in probed for c in r["checkpoints"]) > 5
 
 
-def test_t5_online_vs_replay(rt, tok):
-    params = BrakeParams(stability_k=2, lambda_c=0.9, use_drift=False, probe_spacing=128)
+@pytest.mark.parametrize("use_drift", [False, True])
+def test_t5_online_vs_replay(rt, tok, questions, use_drift):
+    params = BrakeParams(stability_k=2, lambda_c=0.9, use_drift=use_drift, probe_spacing=128)
     max_new = int(os.environ.get("BOB_T5_MAX_NEW", "4096"))
     eng = OnlineEngine(rt, tok, [EOS], OnlineConfig(max_new_tokens=max_new, drift_layer=21))
-    reqs = [OnlineRequest(f"q{i}", 0, 0, 1000 + i, tuple(p)) for i, p in enumerate(prompts(tok))]
+    reqs = [
+        OnlineRequest(f"q{i}", 0, 0, 1000 + i, tuple(p))
+        for i, p in enumerate(prompts(tok, questions))
+    ]
     online = eng.run(reqs, policy=params)
     ann = Annotator(rt, tok, [EOS], AnnotatorConfig())
     mismatched = []
@@ -106,5 +117,31 @@ def test_t5_online_vs_replay(rt, tok):
         keys = ("stop_reason", "g_reason", "g_probe", "g_final", "answer")
         if any(rep[k] != on[k] for k in keys):
             mismatched.append({k: (on[k], rep[k]) for k in keys})
-    print("T5 mismatches:", mismatched)
-    assert len(mismatched) <= 1, mismatched
+    print(f"T5 (drift={use_drift}) mismatches {len(mismatched)}/{len(reqs)}:", mismatched)
+    assert len(mismatched) <= len(reqs) // 10, mismatched
+
+
+def test_t11_bf16_divergence_is_reported(rt, tok, questions):
+    """Root trace alone vs the same root decoded next to other rows (same seed)."""
+    ps = prompts(tok, questions)
+    cfg = OnlineConfig(max_new_tokens=1024, drift_layer=21)
+    alone = OnlineEngine(rt, tok, [EOS], cfg).run(
+        [OnlineRequest("q0", 0, 0, 77, tuple(ps[0]))], policy=None
+    )[0]["gen_ids"]
+    first_diff = []
+    for k in range(1, 6):
+        reqs = [OnlineRequest("q0", 0, 0, 77, tuple(ps[0]))] + [
+            OnlineRequest(f"o{j}", 0, 0, 500 + j, tuple(ps[j])) for j in range(1, 1 + k)
+        ]
+        batched = OnlineEngine(rt, tok, [EOS], cfg).run(reqs, policy=None)[0]["gen_ids"]
+        n = min(len(alone), len(batched))
+        diff = next((i for i in range(n) if alone[i] != batched[i]), n)
+        first_diff.append(diff)
+    first_diff.sort()
+    print(
+        "T11 bf16 first divergent token with 1-5 neighbours:",
+        first_diff,
+        "median",
+        first_diff[len(first_diff) // 2],
+    )
+    assert first_diff[0] > 0

@@ -71,6 +71,14 @@ def small_detector():
 # Probe unit pieces ------------------------------------------------------------------------
 
 
+def test_annotation_driver_knows_every_template():
+    from bob.orchestration.annotate_run import PROBE_TEMPLATES
+    from bob.signals.probe import TEMPLATES
+
+    assert set(PROBE_TEMPLATES) == set(TEMPLATES) - {"forced"}
+    assert not TEMPLATES["forced"].checks_think_close
+
+
 def test_normalize_answer():
     assert normalize_answer(r"\boxed{\dfrac{1}{2}}") == r"\frac{1}{2}"
     assert normalize_answer(r"\boxed{ 3 . }") == "3"
@@ -255,6 +263,16 @@ def test_annotation_shapes_and_drift(rt, tokenizer):
     assert all(set(c["probes"]) == {"deer", "dynasor"} for c in a.checkpoints)
     assert all(c["eat"] is not None for c in a.checkpoints)
     assert a.meta["finished"] and a.meta["forced"] is None
+    # Segment statistics follow detector segments, grid-only points their last grid span.
+    prev = 0
+    first = True
+    for c in a.checkpoints:
+        if c["is_detector"]:
+            assert c["segment_tokens"] == c["position"] - prev
+            assert (c["drift"]["1"] is None) == first
+            prev, first = c["position"], False
+        else:
+            assert c["segment_tokens"] == min(16, c["position"])
     # Logprob of generated token 0 equals the prompt's last-position distribution.
     ref = reference_last_logits(rt.model, p).clone()
     ref[REAL_VOCAB:] = float("-inf")

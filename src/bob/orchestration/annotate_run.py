@@ -8,23 +8,26 @@ Reads the generations of a P-Gen run (all its shards), keeps samples with
         <trace>.npz    per-token entropy, confidence, log-probability, segment sums
         timing.jsonl   one line per annotated trace
 
-Trace k of the sorted trace list goes to annotation shard k mod n. A trace counts as done
-when its .json exists. The .npz is written first and the .json last, both atomically,
+A trace goes to annotation shard crc32(trace name) mod n, so its shard never changes.
+A trace counts as done when its .json exists. The .npz is written first and the .json last, both atomically,
 so a killed job never leaves a half-written trace that looks finished.
 
     slurm/submit.sh --array=0-3 -- python -m bob.orchestration.annotate_run \\
         --gen-run-id p2-math500-gen --samples-per-problem 4 --shards 4
 
-`--limit N` annotates only the first N traces of the shard (G1 timing runs).
+`--limit N` annotates only the first N traces of the shard (G1 timing runs). Rerunning a
+shard folder with different settings is refused, so a folder never mixes trace formats.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import time
+import zlib
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,8 +38,6 @@ from bob.orchestration import runinfo
 from bob.orchestration.generate import DEFAULT_TAG, run_root, shard_index
 from bob.orchestration.registry import load_registry_entry
 from bob.orchestration.smoke import GENERATIONS
-
-EOS_ID = 151643
 
 
 def trace_name(rec: dict[str, Any]) -> str:
@@ -66,24 +67,53 @@ def _atomic_npz(path: Path, arrays: dict[str, np.ndarray]) -> None:
     os.replace(tmp, path)
 
 
-def _json_default(o):
-    if isinstance(o, np.generic):
-        return o.item()
-    raise TypeError(type(o))
-
-
 def write_trace(out: Path, name: str, ann) -> None:
     _atomic_npz(out / f"{name}.npz", ann.arrays)
     tmp = out / f"{name}.json.tmp"
     tmp.write_text(
         json.dumps(
-            {"meta": ann.meta, "checkpoints": ann.checkpoints},
+            _sanitize({"meta": ann.meta, "checkpoints": ann.checkpoints}),
             ensure_ascii=False,
-            default=_json_default,
+            allow_nan=False,
         ),
         encoding="utf-8",
     )
     os.replace(tmp, out / f"{name}.json")
+
+
+# Answer-probe wordings an annotation may log (bob.signals.probe.TEMPLATES minus "forced",
+# which only runs at the end of an unfinished trace). Kept here so this module imports
+# without torch. tests/test_engine.py checks the two lists agree.
+PROBE_TEMPLATES = ("deer", "dynasor")
+
+
+def annotation_shard(name: str, n_shards: int) -> int:
+    """Stable shard of a trace: depends only on its name, never on which other traces
+    exist, so annotating before P-Gen finishes cannot move a trace to another shard."""
+    return zlib.crc32(name.encode("utf-8")) % n_shards
+
+
+def parse_templates(text: str | None, dataset: str) -> tuple[str, ...]:
+    if text is None:  # spec P2: both wordings on the pilot only
+        return ("deer", "dynasor") if dataset == "pilot" else ("deer",)
+    names = tuple(t.strip() for t in text.split(",") if t.strip())
+    bad = [t for t in names if t not in PROBE_TEMPLATES]
+    if not names or bad or len(set(names)) != len(names):
+        raise SystemExit(f"bad --templates {text!r}, choose from deer, dynasor")
+    return names
+
+
+def _sanitize(obj):
+    """NaN and inf become None, numpy scalars become Python numbers (strict JSON)."""
+    if isinstance(obj, dict):
+        return {k: _sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_sanitize(v) for v in obj]
+    if isinstance(obj, np.generic):
+        obj = obj.item()
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -93,7 +123,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--samples-per-problem", type=int)
     ap.add_argument("--shards", type=int, default=1)
     ap.add_argument("--shard", type=int, help="default: SLURM_ARRAY_TASK_ID, or 0 if unset")
-    ap.add_argument("--templates", default="deer", help="comma-separated probe templates")
+    ap.add_argument(
+        "--templates",
+        help="comma-separated probe templates (default: deer,dynasor on the pilot, else deer)",
+    )
     ap.add_argument("--no-eat", action="store_true")
     ap.add_argument("--grid", type=int, default=128)
     ap.add_argument("--cached-token-cap", type=int, default=100_000)
@@ -104,26 +137,90 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def annotation_settings(args, templates) -> dict:
+    """Everything that changes the content of a trace file. A shard folder holds one."""
+    return {
+        "templates": list(templates),
+        "eat": not args.no_eat,
+        "grid": args.grid,
+        "samples_per_problem": args.samples_per_problem,
+        "shards": args.shards,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     started = time.time()
     cfg = load_registry_entry(args.gen_run_id)
-    root = run_root(cfg, args.tag)
-    traces = select_traces(list(iter_generations(root)), args.samples_per_problem)
-    traces = [t for t in traces if t["gen_tokens"] >= args.min_tokens]
+    templates = parse_templates(args.templates, cfg.dataset.name)
+    if args.shards < 1:
+        raise SystemExit("--shards must be at least 1")
     shard = args.shard
     if shard is None:
         shard = shard_index(None) if "SLURM_ARRAY_TASK_ID" in os.environ else 0
-    mine = traces[shard :: args.shards]
+    if not 0 <= shard < args.shards:
+        raise SystemExit(f"shard {shard} out of range for {args.shards} shards")
+
+    root = run_root(cfg, args.tag)
+    traces = select_traces(list(iter_generations(root)), args.samples_per_problem)
+    empty = [trace_name(t) for t in traces if t["gen_tokens"] == 0]
+    traces = [t for t in traces if t["gen_tokens"] >= max(args.min_tokens, 1)]
+    mine = [t for t in traces if annotation_shard(trace_name(t), args.shards) == shard]
     out = root / args.out_name / f"shard-{shard:03d}"
     out.mkdir(parents=True, exist_ok=True)
+
+    settings = annotation_settings(args, templates)
+    manifest_path = out / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest["settings"] != settings:
+            raise SystemExit(
+                f"{out} was annotated with {manifest['settings']}, not {settings}. "
+                "Use another --out-name."
+            )
+    else:
+        manifest = {
+            "gen_run_id": cfg.run_id,
+            "tag": args.tag,
+            "model": {"id": cfg.model.id, "revision": cfg.model.revision, "dtype": cfg.model.dtype},
+            "dataset": cfg.dataset.name,
+            "shard": {"index": shard, "count": args.shards},
+            "settings": settings,
+            "sessions": [],
+            "status": "running",
+        }
+
     todo = [t for t in mine if not (out / f"{trace_name(t)}.json").exists()]
     if args.limit is not None:
         todo = todo[: args.limit]
     print(f"{len(traces)} traces, shard {shard}/{args.shards}: {len(todo)} to do -> {out}")
-    if not todo:
-        return
+    if empty:
+        print(f"skipping {len(empty)} empty traces: {empty[:5]}")
+    session = {
+        "started_unix": started,
+        "args": vars(args),
+        "git": runinfo.git_info(),
+        "libraries": runinfo.library_versions(),
+        "gpus": runinfo.gpu_info(),
+        "slurm": runinfo.slurm_info(),
+        "n_shard_traces": len(mine),
+        "n_todo": len(todo),
+        "skipped_empty": empty,
+    }
+    manifest["sessions"].append(session)
+    runinfo.write_json(manifest_path, manifest)
+    done = 0
+    if todo:
+        done = _annotate(args, cfg, templates, todo, out, started)
+    session["n_done"] = done
+    session["ended_unix"] = time.time()
+    n_have = sum((out / f"{trace_name(t)}.json").exists() for t in mine)
+    manifest["n_annotated"] = n_have
+    manifest["status"] = "complete" if n_have == len(mine) else "partial"
+    runinfo.write_json(manifest_path, manifest)
 
+
+def _annotate(args, cfg, templates, todo, out: Path, started: float) -> int:
     import torch
     from transformers import AutoTokenizer
 
@@ -131,6 +228,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     from bob.signals.annotate import CANDIDATE_LAYERS, Annotator, AnnotatorConfig
 
     tok = AutoTokenizer.from_pretrained(cfg.model.id, revision=cfg.model.revision)
+    if tok.eos_token_id is None:
+        raise SystemExit("tokenizer has no EOS id")
     rt = Runtime.from_pretrained(
         cfg.model.id,
         cfg.model.revision,
@@ -141,27 +240,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         pad_id=tok.pad_token_id or 0,
     )
     acfg = AnnotatorConfig(
-        templates=tuple(args.templates.split(",")),
+        templates=templates,
         eat=not args.no_eat,
         grid=args.grid,
         cached_token_cap=args.cached_token_cap,
     )
-    annotator = Annotator(rt, tok, [EOS_ID], acfg)
-    runinfo.write_json(
-        out / "manifest.json",
-        {
-            "gen_run_id": cfg.run_id,
-            "tag": args.tag,
-            "args": vars(args),
-            "annotator": {k: v for k, v in acfg.__dict__.items() if k != "detector"},
-            "detector": acfg.detector.__dict__,
-            "git": runinfo.git_info(),
-            "libraries": runinfo.library_versions(),
-            "gpus": runinfo.gpu_info(),
-            "slurm": runinfo.slurm_info(),
-            "n_traces_shard": len(mine),
-        },
-    )
+    annotator = Annotator(rt, tok, [tok.eos_token_id], acfg)
+    done = 0
     for i, rec in enumerate(todo):
         if args.stop_after_s is not None and time.time() - started > args.stop_after_s:
             print(f"stopping after {i} traces (time limit)", flush=True)
@@ -173,6 +258,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         ann.meta["peak_alloc_bytes"] = torch.cuda.max_memory_allocated()
         name = trace_name(rec)
         write_trace(out, name, ann)
+        done += 1
         t = ann.meta["timing"]
         runinfo.append_jsonl(
             out / "timing.jsonl",
@@ -190,6 +276,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"{ann.meta['n_positions']} pos, {t['total_s']:.1f}s",
             flush=True,
         )
+    return done
 
 
 if __name__ == "__main__":

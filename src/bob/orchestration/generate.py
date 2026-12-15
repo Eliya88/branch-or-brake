@@ -103,7 +103,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--tag", default=DEFAULT_TAG, help="run directory name under the run id")
     ap.add_argument("--shard", type=int, help="shard index (default: SLURM_ARRAY_TASK_ID)")
-    ap.add_argument("--chunk-size", type=int, default=512, help="requests per vLLM call")
+    ap.add_argument(
+        "--chunk-size",
+        type=int,
+        default=64,
+        help="requests per vLLM call. Smaller loses less on a kill and lets --stop-after-s "
+        "act sooner, larger batches better as short traces finish",
+    )
     ap.add_argument("--stop-after-s", type=float, help="start no new chunk after this long")
     ap.add_argument("--grader-workers", type=int, default=4)
     ap.add_argument("--merge", action="store_true", help="summarize all shards and exit")

@@ -12,6 +12,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 _REPLACEMENT = "�"
+# A UTF-8 character spans at most 4 bytes, so a byte-level BPE token run longer than this
+# that still ends in U+FFFD is a genuinely invalid sequence, not an unfinished character.
+_MAX_PENDING = 6
 
 
 class IncrementalDetokenizer:
@@ -34,7 +37,9 @@ class IncrementalDetokenizer:
         self._ids.append(int(token_id))
         prefix_text = self._decode(self._ids[self._prefix_offset : self._read_offset])
         new_text = self._decode(self._ids[self._prefix_offset :])
-        if len(new_text) > len(prefix_text) and not new_text.endswith(_REPLACEMENT):
+        pending = len(self._ids) - self._read_offset
+        complete = not new_text.endswith(_REPLACEMENT) or pending >= _MAX_PENDING
+        if len(new_text) > len(prefix_text) and complete:
             piece = new_text[len(prefix_text) :]
             self._prefix_offset = self._read_offset
             self._read_offset = len(self._ids)

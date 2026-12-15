@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import statistics
 import time
 from collections import Counter
@@ -37,6 +38,7 @@ GENERATIONS = "generations.jsonl"
 SAMPLES = "samples.jsonl"
 SUMMARY = "summary.json"
 MANIFEST = "manifest.json"
+TOKEN_KEYS = ("prompt_ids", "token_ids")
 
 
 @dataclass(frozen=True)
@@ -280,11 +282,17 @@ def run(
         session["gpu_used_peak_mib"] = sampler.peak_mib
     session["ended_unix"] = time.time()
 
-    records = list(runinfo.read_jsonl(gen_path))
+    # Token ids stay in generations.jsonl only. samples.jsonl is graded metadata and
+    # text, written to a temporary file first so a killed job never leaves half of it.
+    records = [
+        {k: v for k, v in r.items() if k not in TOKEN_KEYS} for r in runinfo.read_jsonl(gen_path)
+    ]
     samples = grade_records(records, workers=grader_workers)
-    with (run_dir / SAMPLES).open("w", encoding="utf-8") as fh:
+    tmp = run_dir / (SAMPLES + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
         for s in samples:
             fh.write(json.dumps(s, ensure_ascii=False) + "\n")
+    os.replace(tmp, run_dir / SAMPLES)
     summary = summarize(samples, manifest["sessions"], n_expected=len(requests))
     summary["run_id"] = cfg.run_id
     summary["backend"] = backend.name
