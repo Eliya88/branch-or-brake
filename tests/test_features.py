@@ -82,6 +82,18 @@ def test_targets_over_detector_rows_only():
     assert [r["y2_deer"] for r in rows] == [True, None, False, None]
 
 
+def test_y2_missing_when_both_probes_invalid():
+    rows = [
+        {"is_detector": True, "deer_correct": False, "deer_normalized": None, "deer_valid": False},
+        {"is_detector": True, "deer_correct": False, "deer_normalized": "4", "deer_valid": False},
+        {"is_detector": True, "deer_correct": False, "deer_normalized": "4", "deer_valid": True},
+        {"is_detector": True, "deer_correct": False, "deer_normalized": None, "deer_valid": False},
+    ]
+    add_targets(rows, ["deer"])
+    # invalid -> invalid (a hedged "4" counts as no answer), invalid -> valid, valid -> invalid
+    assert [r["y2_deer"] for r in rows] == [None, True, True, None]
+
+
 def test_y1_false_once_a_later_probe_is_wrong():
     rows = [
         {"is_detector": True, "deer_correct": c, "deer_normalized": a}

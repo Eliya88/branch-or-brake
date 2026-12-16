@@ -21,8 +21,10 @@ Targets, per template, over detector checkpoints only (the positions the control
 sees), in position order within a trace:
 
 * `y1_<t>`: the probe is correct here and at every later detector checkpoint (safe to stop).
-* `y2_<t>`: the next detector checkpoint's normalized answer differs (instability). Missing
-  at the last detector checkpoint.
+* `y2_<t>`: the next detector checkpoint's answer differs (instability). Answers are compared
+  as the controller sees them: an invalid probe (no box, empty or hedged) counts as no
+  answer, so valid -> invalid and invalid -> valid are changes. Missing when both probes
+  are invalid (nothing to compare) and at the last detector checkpoint.
 
 These tables hold labels, so they are analysis-only. The controller and replay code never
 read them (T6).
@@ -158,7 +160,13 @@ def add_targets(rows: list[dict[str, Any]], templates: Sequence[str]) -> None:
                 later_all = bool(ok) and later_all
             r[f"y1_{t}"] = later_all
             if i + 1 < len(det):
-                r[f"y2_{t}"] = det[i + 1][f"{t}_normalized"] != r[f"{t}_normalized"]
+                a, b = _seen_answer(r, t), _seen_answer(det[i + 1], t)
+                r[f"y2_{t}"] = None if a is None and b is None else a != b
+
+
+def _seen_answer(row: dict[str, Any], t: str) -> str | None:
+    """The answer the controller's stability count sees: None for an invalid probe."""
+    return row[f"{t}_normalized"] if row.get(f"{t}_valid", True) else None
 
 
 def trace_row(
