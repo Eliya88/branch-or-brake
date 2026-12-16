@@ -84,6 +84,7 @@ def test_derive_drops_checkpoint_zero_and_keeps_rows_aligned():
     assert len(f) == 4 * 4
     assert f.drift.notna().all()
     rows = model_rows(f, "y1")
+    assert len(rows) == 4 * 3  # checkpoint 1 has no drift slope
     assert set(MODELS["M2"]) <= set(rows.columns)
     assert np.isfinite(rows[MODELS["M2"]].to_numpy(float)).all()
 

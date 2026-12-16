@@ -14,8 +14,9 @@ Nested logistic models (standardized features, L2, C = 1):
 * M2   = M1 + drift (value, EMA, slope)
 * M0+D = M0 + drift
 
-Every model of one target is fit and scored on exactly the same rows. Checkpoint 0 of a
-trace has no drift, so it is dropped for all models. Position covariates are causal
+Every model of one target is fit and scored on exactly the same rows. The first two
+detector checkpoints of a trace are dropped for all models: checkpoint 0 has no drift and
+checkpoint 1 has no drift slope (it needs two drift values). Position covariates are causal
 (tokens so far, segment length, trigger type, checkpoints so far), never relative to the
 final length, which is unknown online.
 
@@ -152,7 +153,10 @@ def derive(cp: pd.DataFrame, drift_col: str, template: str = "deer") -> pd.DataF
 
 
 def model_rows(f: pd.DataFrame, target: str) -> pd.DataFrame:
-    """Rows usable by every model for `target`: target known, all M2 features finite."""
+    """Rows usable by every model for `target`: target known, all M2 features finite.
+
+    This drops checkpoint 1 of each trace as well, whose drift slope is undefined.
+    """
     cols = MODELS["M2"]
     ok = f[target].notna() & np.isfinite(f[cols].to_numpy(float)).all(axis=1)
     return f[ok].reset_index(drop=True)
@@ -378,11 +382,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--run", help="test run id (stage test)")
     ap.add_argument("--tag", default=DEFAULT_TAG)
     ap.add_argument("--folds", type=int, default=5)
-    ap.add_argument("--n-boot", type=int, default=2000)
+    ap.add_argument(
+        "--n-boot",
+        type=int,
+        default=None,
+        help="bootstrap resamples (default 2,000 for pilot, 10,000 for test as in spec E)",
+    )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--confirm-frozen", action="store_true", help="required for stage test")
     args = ap.parse_args(argv)
 
+    if args.n_boot is None:
+        args.n_boot = 2000 if args.stage == "pilot" else 10000
     pilot_dir = run_root(load_registry_entry(args.pilot_run), args.tag) / "analysis"
     if args.stage == "pilot":
         report, models = pilot_stage(
