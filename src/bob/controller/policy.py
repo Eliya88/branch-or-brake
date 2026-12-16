@@ -64,7 +64,7 @@ class BrakeParams:
 
 
 ENTROPY_STATS = ("mean", "max", "p90", "last")
-VOTE_WEIGHTS = ("group_conf", "probe_conf", "uniform")
+VOTE_WEIGHTS = ("group_conf", "own_group_conf", "probe_conf", "uniform")
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,8 @@ class BranchParams:
     r_min: int = 2048  # min remaining budget (tokens) to fork
     prune_s: float | None = None  # prune when the current group confidence < s (None: off)
     prune_window: int = 512  # sliding window of the group confidence (tokens)
-    vote_weight: str = "group_conf"  # group_conf, probe_conf (ablation) or uniform
+    # group_conf (whole sequence), own_group_conf (own tokens only), probe_conf (ablation), uniform
+    vote_weight: str = "group_conf"
 
     def __post_init__(self) -> None:
         if self.entropy_stat not in ENTROPY_STATS:

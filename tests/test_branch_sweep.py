@@ -10,6 +10,7 @@ import pytest
 from bob.analysis.branch_grid import (
     BRAKE_PICK,
     EAGER_M,
+    band_diagnostics,
     build_grid,
     fire_rate,
     load_config,
@@ -17,7 +18,7 @@ from bob.analysis.branch_grid import (
     theta_for_rate,
     uncertain,
 )
-from bob.analysis.branch_sweep_report import summarize_config
+from bob.analysis.branch_sweep_report import revote, same_weights, summarize_config
 from bob.branching.groupconf import GroupConfidence
 from bob.branching.stats import lowest_group_conf, segment_stat
 from bob.controller.policy import (
@@ -120,7 +121,33 @@ def test_probed_checkpoints_follow_spacing_and_stop_at_the_brake():
     assert pts[0]["h"] == pytest.approx(entropy[100:150].mean())  # since the last detector cp
     assert pts[1]["h"] == pytest.approx(entropy[150:300].mean())
     assert [p["stability"] for p in pts] == [1, 1]
+    assert [p["probe_idx"] for p in pts] == [1, 2]
     assert pts[1]["conf"] == 0.999
+
+
+def test_band_diagnostics_counts_first_probe_and_root_cooldown():
+    pt = lambda idx, h, k=0: {
+        "position": 100 * idx,
+        "h": h,
+        "stability": k,
+        "conf": 0.5,
+        "probe_idx": idx,
+    }
+    traces = [
+        [pt(1, 1.0), pt(2, 0.1)],  # fires at the first probe only
+        [pt(1, 0.1), pt(2, 1.0), pt(3, 1.0)],  # fires at probes 2 and 3
+        [pt(1, 0.1)],  # never
+        [],
+    ]
+    d = band_diagnostics(traces, {"q": 0.5})
+    assert d["n_traces"] == 4
+    q = d["q"]
+    assert q["fire_rate_per_trace"] == 3 / 4
+    assert q["frac_traces_fired"] == 2 / 4
+    assert q["frac_fired_at_first_probe"] == 1 / 4
+    assert q["median_first_fire_position"] == 150
+    assert q["root_cooldown_fire_rate_per_trace"] == 2 / 4  # probes >= cooldown (2)
+    assert q["root_cooldown_frac_traces_fired"] == 1 / 4
 
 
 def test_theta_for_rate_matches_the_count():
@@ -160,6 +187,12 @@ def test_build_grid_shape_and_rate_matching():
         assert (pooled >= theta).sum() == round(rate[name] * 20)
     assert grid["prune_s"] == pytest.approx(6.0)
     names = [c["name"] for c in grid["configs"]]
+    check = grid["lambda_low_check"]
+    third = "bob_tq90_l0.9" if check["replaced_by_tq90"] else "bob_tq75_l0.99"
+    assert third in names
+    assert check["replaced_by_tq90"] == (
+        check["fire_rate_q75_l0.99"] < check["fire_rate_q75_l0.9"] * 1.15
+    )
     assert sum(c["method"] == "bob" for c in grid["configs"]) == 4
     assert sum(c["method"] == "eager" for c in grid["configs"]) == 4
     assert len(set(names)) == 8
@@ -185,10 +218,12 @@ def test_memory_guard():
     bob = {"name": "b", "branch": BranchParams().__dict__, "eager": None}
     eager = {"name": "e", "branch": None, "eager": {"theta": 1.0, "max_sequences": EAGER_M}}
     for entry in (bob, eager):
-        check_memory(entry, 300, 16_384, 60, CACHED_TOKEN_CAP)
+        check_memory(entry, 500, 16_384, 60, CACHED_TOKEN_CAP, slack=512)
     big = {"name": "e8", "branch": None, "eager": {"theta": 1.0, "max_sequences": 8}}
     with pytest.raises(SystemExit):
         check_memory(big, 300, 16_384, 60, CACHED_TOKEN_CAP)
+    with pytest.raises(SystemExit):  # the growth slack counts
+        check_memory(eager, 300, 16_384, 60, 4 * (300 + 16_384) + 60, slack=512)
 
 
 def test_split_arrays_and_sanitize():
@@ -240,10 +275,25 @@ def test_summarize_config():
             "n_pruned": 0,
             "vote_margin": 1.0,
             "stop_reason": "vote",
+            "branches": [
+                {
+                    "branch_id": 0,
+                    "stop_reason": "budget",
+                    "cap": "problem" if i == 0 else None,
+                    "answer": "\\boxed{1}",
+                    "normalized": "1",
+                    "correct": True,
+                    "group_conf": 5.0,
+                    "own_group_conf": 5.0,
+                }
+            ],
         }
         for i in range(6)
     ]
     s = summarize_config(rows, n_expected=6, cap=32_768)
+    assert s["n_problem_cap_stops"] == 1 and s["max_over_problem_cap"] == 0
+    assert s["n_multi_ballot"] == 0 and s["same_group_conf_rate"] is None
+    assert s["accuracy_own_group_conf_vote"] == 1.0
     assert s["complete"] and s["accuracy"] == pytest.approx(4 / 6)
     assert s["branched_rate"] == pytest.approx(4 / 6)
     assert s["mean_total_processed"] == pytest.approx(3510)
@@ -254,3 +304,34 @@ def test_registry_entry():
     cfg = load_registry_entry("row6a-branch-sweep")
     assert cfg.dataset.name == "pilot" and cfg.dataset.levels == (4, 5)
     assert cfg.dataset.limit == 40 and cfg.sampling.n_samples == 1
+
+
+def _branch(bid, norm, correct, gc, own, stop="eos"):
+    return {
+        "branch_id": bid,
+        "answer": None if norm is None else f"\\boxed{{{norm}}}",
+        "normalized": norm,
+        "correct": correct,
+        "group_conf": gc,
+        "own_group_conf": own,
+        "stop_reason": stop,
+    }
+
+
+def test_revote_and_same_weights():
+    # Shared prefix trough: every group_conf is 3.0, so the vote is a plain majority ("2").
+    # Own windows favour the lone correct branch.
+    r = {
+        "branches": [
+            _branch(0, "1", True, 3.0, 9.0),
+            _branch(1, "2", False, 3.0, 2.0),
+            _branch(2, "2", False, 3.0, 2.5),
+            _branch(3, "1", True, 3.0, 99.0, stop="pruned"),  # pruned: no vote
+        ]
+    }
+    assert same_weights(r) is True
+    assert same_weights(r, "own_group_conf") is False
+    assert revote(r, "group_conf") is False
+    assert revote(r, "own_group_conf") is True
+    assert same_weights({"branches": [_branch(0, "1", True, 1.0, 1.0)]}) is None
+    assert revote({"branches": [_branch(0, None, False, 1.0, 1.0)]}, "group_conf") is False

@@ -23,8 +23,17 @@ without reading any label:
 
 Configurations, one factor at a time around a centre (Branch-or-Brake defaults otherwise):
 tau_H at q75 with lambda_low 0.9 (centre), tau_H at q50, lambda_low 0.99, and the centre
-with pruning. EAGer-style with M = 4: theta matched to tau_H at q50, q75 and q90, plus the
-EAGer paper's initial theta of 2.0.
+with pruning. lambda_low = 0.99 only differs from 0.9 at checkpoints with k >= K and a
+confidence in [0.9, 0.99), so if it raises the q75 firing rate by less than 15% it is
+replaced by tau_H at q90 (rule fixed before seeing the numbers). EAGer-style with M = 4:
+theta matched to tau_H at q50, q75 and q90, plus the EAGer paper's initial theta of 2.0.
+
+Diagnostics (not used for the grid): the same firing statistics on the level 1-3 pilot
+traces, which row 6a does not run but MATH-500 does. The first probed checkpoint always has
+k <= 1 < K, so the uncertainty arm holds there and an easy problem forks whenever its early
+segment entropy reaches tau_H. Per level band and tau_H: firing rate per trace, fraction of
+traces with at least one firing, fraction firing at the first probe, and the same counts
+without the first `cooldown` probes (what a root cooldown would remove).
 
 Output: `<run>/main/analysis/branch_grid.json`, read by `bob.orchestration.branch_sweep`.
 """
@@ -73,6 +82,7 @@ LEVELS = (4, 5)
 TAU_QUANTILES = (0.5, 0.75, 0.9)
 LAMBDA_LOW = 0.9
 LAMBDA_LOW_ALT = 0.99
+LAMBDA_REDUNDANT = 0.15  # lambda_low 0.99 must raise the firing rate by this much to stay
 PRUNE_PERCENTILE = 10
 EAGER_PAPER_THETA = 2.0
 # M is reduced from EAGer's 32 to fit a 24 GB card: a single problem is never evicted, so
@@ -101,6 +111,7 @@ def probed_checkpoints(
     out = []
     prev = 0
     g_probe = 0
+    n_probes = 0
     for rec in records:
         if not is_detector(rec):
             continue
@@ -111,13 +122,22 @@ def probed_checkpoints(
         if tracker.should_probe(pos):
             pr = ProbeResult(**rec["probes"][brake.template_id])
             g_probe += probe_cost(pr, brake)
+            n_probes += 1
             view = probe_view(pr)
         state = tracker.update(pos, rec["detected_at"], None, view, seg_entropy=h)
         d = decide(state, BudgetState(rec["detected_at"] + g_probe, cap), brake)
         if d.action is Action.BRAKE:
             break
         if view is not None:
-            out.append({"position": pos, "h": h, "stability": state.stability, "conf": view.conf})
+            out.append(
+                {
+                    "position": pos,
+                    "h": h,
+                    "stability": state.stability,
+                    "conf": view.conf,
+                    "probe_idx": n_probes,
+                }
+            )
     return out
 
 
@@ -131,14 +151,51 @@ def theta_for_rate(token_entropy: np.ndarray, n_traces: int, rate: float) -> flo
     return float(np.partition(token_entropy, -k)[-k])
 
 
-def fire_rate(points: Sequence[dict[str, Any]], n_traces: int, tau: float, lam: float) -> float:
-    k = BRAKE_PICK.stability_k
-    hits = sum(
-        1
-        for p in points
-        if not math.isnan(p["h"]) and p["h"] >= tau and uncertain(p["stability"], p["conf"], k, lam)
+def fires(p: dict[str, Any], tau: float, lam: float, min_probe_idx: int = 1) -> bool:
+    """The entropy and uncertainty gates of the branch rule hold at this probed checkpoint
+    (tree caps, cooldown and R_min ignored)."""
+    return (
+        p.get("probe_idx", 1) >= min_probe_idx
+        and not math.isnan(p["h"])
+        and p["h"] >= tau
+        and uncertain(p["stability"], p["conf"], BRAKE_PICK.stability_k, lam)
     )
-    return hits / n_traces
+
+
+def fire_rate(
+    points: Sequence[dict[str, Any]], n_traces: int, tau: float, lam: float, min_probe_idx: int = 1
+) -> float:
+    return sum(fires(p, tau, lam, min_probe_idx) for p in points) / n_traces
+
+
+def band_diagnostics(
+    traces: Sequence[Sequence[dict[str, Any]]], tau: dict[str, float], lam: float = LAMBDA_LOW
+) -> dict[str, Any]:
+    """Firing statistics of each tau over traces, each given as its list of points."""
+    n = len(traces)
+    # A child may fork at its cooldown-th probe (B.4), so a root cooldown would allow this one.
+    skip = BranchParams().cooldown
+    out: dict[str, Any] = {"n_traces": n}
+    for name, t in tau.items():
+        first = [next((p for p in pts if fires(p, t, lam)), None) for pts in traces]
+        fired = [f for f in first if f is not None]
+        out[name] = {
+            "fire_rate_per_trace": sum(fires(p, t, lam) for pts in traces for p in pts) / n,
+            "frac_traces_fired": len(fired) / n,
+            "frac_fired_at_first_probe": sum(f["probe_idx"] == 1 for f in fired) / n,
+            "median_first_fire_position": float(np.median([f["position"] for f in fired]))
+            if fired
+            else None,
+            "root_cooldown_fire_rate_per_trace": sum(
+                fires(p, t, lam, skip) for pts in traces for p in pts
+            )
+            / n,
+            "root_cooldown_frac_traces_fired": sum(
+                any(fires(p, t, lam, skip) for p in pts) for pts in traces
+            )
+            / n,
+        }
+    return out
 
 
 def build_grid(
@@ -161,11 +218,17 @@ def build_grid(
     prune_s = float(np.nanpercentile(np.asarray(lowest_gc, dtype=np.float64), PRUNE_PERCENTILE))
     paper_rate = float((token_entropy >= EAGER_PAPER_THETA).sum() / n_traces)
 
+    rate_alt = fire_rate(points, n_traces, tau["q75"], LAMBDA_LOW_ALT)
+    replace_alt = rate_alt < rate["q75"] * (1 + LAMBDA_REDUNDANT)
+    if replace_alt:
+        third = ("bob_tq90_l0.9", BranchParams(tau_h=tau["q90"], lambda_low=LAMBDA_LOW))
+    else:
+        third = ("bob_tq75_l0.99", BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW_ALT))
     centre = BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW)
     bob = [
         ("bob_tq75_l0.9", centre),
         ("bob_tq50_l0.9", BranchParams(tau_h=tau["q50"], lambda_low=LAMBDA_LOW)),
-        ("bob_tq75_l0.99", BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW_ALT)),
+        third,
         (
             "bob_tq75_l0.9_prune",
             BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW, prune_s=prune_s),
@@ -195,6 +258,13 @@ def build_grid(
         "n_uncertain_checkpoints": int(hs.size),
         "tau_h": tau,
         "fire_rate_per_trace": rate,
+        "lambda_low_check": {
+            "fire_rate_q75_l0.9": rate["q75"],
+            "fire_rate_q75_l0.99": rate_alt,
+            "relative_increase": rate_alt / rate["q75"] - 1 if rate["q75"] else None,
+            "threshold": LAMBDA_REDUNDANT,
+            "replaced_by_tq90": bool(replace_alt),
+        },
         "eager_theta": theta,
         "eager_paper_theta_rate_per_trace": paper_rate,
         "prune_s": prune_s,
@@ -214,7 +284,7 @@ def load_config(entry: dict[str, Any]) -> tuple[BranchParams | None, EagerParams
 
 
 def _trace_part(args) -> list[dict[str, Any]]:
-    paths, max_new = args
+    paths, max_new, levels = args
     out = []
     for path in paths:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -223,6 +293,7 @@ def _trace_part(args) -> list[dict[str, Any]]:
         out.append(
             {
                 "key": tuple(data["meta"][k] for k in KEY),
+                "level": levels[path.stem],
                 "points": probed_checkpoints(
                     data["checkpoints"], ent, BRAKE_PICK, max_new_tokens=max_new
                 ),
@@ -248,18 +319,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         for d in sorted(root.glob("shard-*"))
         for s in runinfo.read_jsonl(d / "samples.jsonl")
     }
-    paths = [p for p in annotation_files(root / args.annot) if level.get(p.stem) in LEVELS]
+    paths = [p for p in annotation_files(root / args.annot) if level.get(p.stem) is not None]
     if not paths:
-        raise SystemExit("no level 4-5 annotation files found")
+        raise SystemExit("no annotation files with a level found")
     chunks = [paths[i :: args.workers * 4] for i in range(min(len(paths), args.workers * 4))]
-    traces: list[dict[str, Any]] = []
+    lv = {p.stem: level[p.stem] for p in paths}
+    every: list[dict[str, Any]] = []
     with ProcessPoolExecutor(args.workers) as ex:
-        for part in ex.map(_trace_part, [(c, cfg.sampling.max_new_tokens) for c in chunks]):
-            traces += part
-    traces.sort(key=lambda t: t["key"])
+        for part in ex.map(_trace_part, [(c, cfg.sampling.max_new_tokens, lv) for c in chunks]):
+            every += part
+    every.sort(key=lambda t: t["key"])
+    traces = [t for t in every if t["level"] in LEVELS]
+    if not traces:
+        raise SystemExit("no level 4-5 traces found")
     points = [p for t in traces for p in t["points"]]
     pooled = np.concatenate([t["entropy"] for t in traces]).astype(np.float64)
     grid = build_grid(points, pooled, [t["lowest_gc"] for t in traces], len(traces))
+    grid["diagnostics"] = {
+        "levels_1_3": band_diagnostics(
+            [t["points"] for t in every if t["level"] in (1, 2, 3)], grid["tau_h"]
+        ),
+        "levels_4_5": band_diagnostics([t["points"] for t in traces], grid["tau_h"]),
+    }
     grid["source"] = {"gen_run_id": cfg.run_id, "tag": args.tag, "annot": args.annot}
     grid["git"] = runinfo.git_info()
     out = root / "analysis" / "branch_grid.json"

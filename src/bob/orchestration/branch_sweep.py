@@ -18,7 +18,8 @@ Array task t runs configuration t // shards on shard t % shards, so the array ha
 
 A problem counts as done when its line is in results.jsonl, so a rerun only does the rest.
 The memory guard refuses a configuration whose single problem could outgrow the cached
-token cap (a lone problem is never evicted).
+token cap (a lone problem is never evicted). The session entry is rewritten after every
+problem, so a job killed at its time limit still records its GPU time and peak memory.
 """
 
 from __future__ import annotations
@@ -68,8 +69,12 @@ def max_rows_per_problem(entry: dict[str, Any]) -> int:
     return 1
 
 
-def check_memory(entry: dict[str, Any], max_prompt: int, max_new: int, reserve: int, cap: int):
-    worst = max_rows_per_problem(entry) * (max_prompt + max_new) + reserve
+def check_memory(
+    entry: dict[str, Any], max_prompt: int, max_new: int, reserve: int, cap: int, slack: int = 0
+) -> int:
+    """Refuse a configuration whose single problem could outgrow `cap` allocated cache
+    columns: its most rows, each at full length plus the buffer growth `slack`."""
+    worst = max_rows_per_problem(entry) * (max_prompt + max_new + slack) + reserve
     if worst > cap:
         raise SystemExit(
             f"{entry['name']}: one problem can reach {worst} cached tokens, over the cap {cap}"
@@ -210,7 +215,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     manifest["sessions"].append(session)
     runinfo.write_json(manifest_path, manifest)
     if todo:
-        session.update(_run(cfg, entry, grid, args, todo, out, seed))
+        _run(
+            cfg,
+            entry,
+            grid,
+            args,
+            todo,
+            out,
+            seed,
+            session,
+            lambda: runinfo.write_json(manifest_path, manifest),
+        )
     session["ended_unix"] = time.time()
     n_have = len(done_keys(out / RESULTS) & {(p.problem_id, seed, 0) for p in problems})
     manifest["n_done"] = n_have
@@ -219,14 +234,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     print(json.dumps({k: session.get(k) for k in ("n_done", "wall_s", "peak_alloc_gib")}))
 
 
-def _run(cfg, entry, grid, args, todo, out: Path, seed: int) -> dict[str, Any]:
+def _run(cfg, entry, grid, args, todo, out: Path, seed: int, session: dict, flush) -> None:
+    """Run the problems, saving each as it finishes. `session` (timing, memory, tokens) is
+    updated and the manifest written after every problem, so a job killed by Slurm still
+    leaves its GPU time on record."""
     import torch
     from transformers import AutoTokenizer
 
     from bob.analysis.branch_grid import load_config
     from bob.controller.policy import BrakeParams
     from bob.data.prompts import prompt_token_ids
-    from bob.runtime.hf import Runtime
+    from bob.runtime.hf import GROWTH_SLACK, Runtime
     from bob.runtime.online import OnlineConfig, OnlineEngine, OnlineRequest
 
     tok = AutoTokenizer.from_pretrained(cfg.model.id, revision=cfg.model.revision)
@@ -261,10 +279,23 @@ def _run(cfg, entry, grid, args, todo, out: Path, seed: int) -> dict[str, Any]:
         ocfg.max_new_tokens,
         reserve,
         ocfg.cached_token_cap,
+        GROWTH_SLACK,
     )
     branch, eager = load_config(entry)
     policy = BrakeParams(**grid["brake"]) if entry["method"] == "bob" else None
     stats = {"n_done": 0, "generated": 0, "processed": 0}
+
+    def record(mem_peak_mib) -> None:
+        wall = time.time() - t0
+        session.update(
+            stats,
+            wall_s=wall,
+            generated_tok_per_s=stats["generated"] / wall if wall > 0 else None,
+            peak_alloc_gib=torch.cuda.max_memory_allocated() / 2**30,
+            peak_nvidia_smi_mib=mem_peak_mib,
+            worst_case_cached_tokens=worst,
+        )
+        flush()
 
     def save(res: dict[str, Any]) -> None:
         light, arrays = split_arrays(res)
@@ -284,20 +315,14 @@ def _run(cfg, entry, grid, args, todo, out: Path, seed: int) -> dict[str, Any]:
             f"({time.time() - t0:.0f}s)",
             flush=True,
         )
+        record(mem.peak_mib)
 
     torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
-    with runinfo.GpuMemorySampler() as mem:
+    mem = runinfo.GpuMemorySampler()
+    with mem:
         engine.run(reqs, policy, branch=branch, eager=eager, on_result=save)
-    wall = time.time() - t0
-    return {
-        **stats,
-        "wall_s": wall,
-        "generated_tok_per_s": stats["generated"] / wall if wall > 0 else None,
-        "peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30,
-        "peak_nvidia_smi_mib": mem.peak_mib,
-        "worst_case_cached_tokens": worst,
-    }
+    record(mem.peak_mib)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,12 @@ import torch
 from transformers.cache_utils import Cache, DynamicLayer
 
 _GROW = 256
+# A full buffer grows by half its size, but by at most _MAX_GROWTH columns, rounded up to a
+# multiple of _GROW. Unbounded 1.5x growth could leave a third of the allocated cache empty,
+# so a cap on filled columns would not bound memory. A grown buffer holds at most
+# GROWTH_SLACK columns past what it needs.
+_MAX_GROWTH = 256
+GROWTH_SLACK = _MAX_GROWTH + _GROW
 
 
 class BufferLayer(DynamicLayer):
@@ -78,7 +84,8 @@ class BufferLayer(DynamicLayer):
         need = self.length + q
         if self._k is None or self._k.shape[2] < need:
             cap = 0 if self._k is None else self._k.shape[2]
-            self.reserve(max(need, cap + cap // 2, _GROW) // _GROW * _GROW + _GROW, key_states)
+            target = max(need, cap + min(cap // 2, _MAX_GROWTH), _GROW)
+            self.reserve(-(-target // _GROW) * _GROW, key_states)
         self._k[:, :, self.length : need] = key_states
         self._v[:, :, self.length : need] = value_states
         self.length = need
@@ -139,8 +146,16 @@ class SeqBatch:
         return [self.width - p for p in self.pad]
 
     def cached_tokens(self) -> int:
-        """Physical footprint in cache columns, padding included (what the cap limits)."""
+        """Filled cache columns, padding included."""
         return self.size * self.width
+
+    def allocated_tokens(self) -> int:
+        """Allocated cache columns, padding and free room on the right included (what the
+        memory actually holds, and what the online cap limits)."""
+        layers = self._layers()
+        if not layers or layers[0]._k is None:
+            return 0
+        return self.size * max(layers[0]._k.shape[2], self.width)
 
     def _layers(self) -> list[BufferLayer]:
         return self.cache.layers  # type: ignore[return-value]
@@ -266,7 +281,7 @@ class Runtime:
         leak through zero attention weights). `on_chunk(i, start, out)` sees chunk
         `[start, start + q)` of prompt i. Each prompt's cache is allocated at its exact
         length plus `reserve` more tokens after the first chunk, so a long prompt does not
-        leave the 1.5x growth slack of `BufferLayer.update` behind.
+        leave the growth slack of `BufferLayer.update` behind.
         """
         if not prompts or any(len(p) == 0 for p in prompts):
             raise ValueError("prompts must be non-empty")

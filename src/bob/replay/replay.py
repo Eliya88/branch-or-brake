@@ -223,7 +223,7 @@ def _end_of_trace(
         g_probe=g_probe,
         g_final=n_gen - g_reason_full + forced.tokens,
         n_probes=n_probes,
-        probe_prompt=probe_prompt,
+        probe_prompt=probe_prompt + forced.prompt_tokens,
         answer_position=n_gen,
         answer_template="forced",
         decisions=decisions,

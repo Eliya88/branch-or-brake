@@ -28,10 +28,11 @@ branch id), so a branch's trajectory does not depend on the other branches (T11)
 With `policy=None` the loop never brakes (plain CoT, or EAGer-style). `probe_all=True` probes
 every detector checkpoint anyway and discards the result, which is what T1 checks.
 
-The GPU-wide cap counts padded cache columns. Probes copy their rows' prefixes, in micro-batches
+The GPU-wide cap counts allocated cache columns (padding and free room included). Probes copy their rows' prefixes, in micro-batches
 of at most `probe_token_cap` prefix tokens, so they add at most about that much on top. A new problem is admitted only when its rows
 would still fit. If the running batch outgrows the cap (a fork is never deferred), every row
-of the most recently admitted problem is evicted: the cache is dropped, tokens and generators
+of the most recently admitted problem is evicted (checked after every step, and also right
+after EAGer-style forks, before the step decodes): the cache is dropped, tokens and generators
 are kept, and the problem is later re-admitted by prefilling each branch's prompt plus
 generated tokens (recomputation is logged, not charged, B.6 rule 7).
 
@@ -39,6 +40,13 @@ Pruning (B.4 Prune): a branch whose current group confidence (the mean DeepConf 
 its last `prune_window` tokens) falls below `prune_s` is pruned, once it has generated at
 least `prune_window` tokens of its own and only while another branch of the problem is still
 decoding or ended with an answer. Pruned branches count in G_reason and do not vote.
+
+A child starts its own brake evidence: its stability, last answer and last valid probe are
+reset at the fork (it keeps the probe spacing), so it brakes only on K probes of its own and a
+budget stop without a valid probe of its own takes a forced answer. Each branch also tracks
+`own_group_conf`, the lowest group confidence over its own tokens only (the whole-sequence
+value until it has a full window of them), so siblings that share a low-confidence prefix can
+still differ in vote weight (`vote_weight="own_group_conf"`).
 
 Token accounting per branch (B.6): own tokens are those generated after the fork point, so
 a shared prefix is charged once, to the branch that generated it. Problem totals are sums
@@ -73,7 +81,7 @@ from bob.controller.policy import (
 from bob.grading.extract import last_boxed
 from bob.orchestration.seeding import derive_seed
 from bob.runtime.detokenize import IncrementalDetokenizer
-from bob.runtime.hf import Runtime, make_generator, sample_token
+from bob.runtime.hf import GROWTH_SLACK, Runtime, make_generator, sample_token
 from bob.signals.checkpoints import CheckpointDetector, DetectorConfig
 from bob.signals.drift import drift as drift_fn
 from bob.signals.probe import THINK_CLOSE, Prober, ProbeResult, normalize_answer
@@ -89,7 +97,7 @@ class OnlineConfig:
     top_k: int = -1
     max_new_tokens: int = 16_384  # per-branch cap
     problem_cap: int | None = None  # default 2 x max_new_tokens (B.6 rule 9)
-    drift_layer: int = 21
+    drift_layer: int = 18  # the Objective 2 layer (P3)
     cached_token_cap: int = 100_000
     # Prefix tokens copied per probe micro-batch (None: all of a step's probes in one batch).
     # A probe copies its row's whole prefix, so peak cache is about cached_token_cap plus
@@ -141,6 +149,7 @@ class _Row:
     detok: IncrementalDetokenizer
     tracker: SignalTracker | None
     gc: GroupConfidence
+    own_gc: GroupConfidence | None = None  # own tokens only (children), None for the root
     ids: list[int] = field(default_factory=list)
     entropy: list[float] = field(default_factory=list)
     conf: list[float] = field(default_factory=list)
@@ -212,7 +221,7 @@ class OnlineEngine:
         return self.prober.reserve_for([self.cfg.template_id])
 
     def _footprint_with(self, batch, extra_len: int, extra_rows: int) -> int:
-        width = max(batch.width, extra_len)
+        width = max(batch.width, extra_len) + GROWTH_SLACK
         return (batch.size + extra_rows) * width + self._reserve()
 
     def _admit(self, batch, rows: list[_Row], running: list[_Problem], waiting) -> None:
@@ -235,7 +244,7 @@ class OnlineEngine:
             running.append(prob)
 
     def _evict_if_needed(self, batch, rows: list[_Row], running: list[_Problem], waiting) -> None:
-        while len(running) > 1 and batch.cached_tokens() + self._reserve() > (
+        while len(running) > 1 and batch.allocated_tokens() + self._reserve() > (
             self.cfg.cached_token_cap
         ):
             victim = running.pop()  # most recently admitted
@@ -270,6 +279,7 @@ class OnlineEngine:
         self._policy, self._branch, self._eager = policy, branch, eager
         cfg = self.cfg
         window = branch.prune_window if branch is not None else DEFAULT_GROUP_WINDOW
+        self._window = window
         problems = []
         for r in requests:
             prob = _Problem(r)
@@ -291,6 +301,7 @@ class OnlineEngine:
             problems.append(prob)
         waiting = list(problems)
         running: list[_Problem] = []
+        self._running, self._waiting = running, waiting
         rows: list[_Row] = []
         batch = self.rt.new_batch()
         self._admit(batch, rows, running, waiting)
@@ -315,12 +326,23 @@ class OnlineEngine:
         stats = token_stats(torch.stack([r.logits for r in rows]))
         ent, conf = stats["entropy"].tolist(), stats["conf"].tolist()
         if self._eager is not None:
+            forked = False
             for i in range(len(rows)):  # children are appended, not revisited this step
                 r = rows[i]
                 if eager_should_fork(ent[i], len(r.prob.branches), self._eager):
                     self._fork(batch, rows, r, 1, "eager", None)
                     ent.append(ent[i])
                     conf.append(conf[i])
+                    forked = True
+            if forked:  # evict before decoding, so new rows never decode over the cap
+                before = list(rows)
+                self._evict_if_needed(batch, rows, self._running, self._waiting)
+                if len(rows) < len(before):
+                    kept = {id(r) for r in rows}
+                    ent = [e for e, r in zip(ent, before, strict=True) if id(r) in kept]
+                    conf = [c for c, r in zip(conf, before, strict=True) if id(r) in kept]
+                if not rows:
+                    return
         toks = [sample_token(r.logits, cfg.temperature, cfg.top_p, cfg.top_k, r.gen) for r in rows]
         out = self.rt.decode_step(batch, toks)
         logits = self.rt.logits(out.hidden[:, -1])
@@ -331,6 +353,8 @@ class OnlineEngine:
             r.entropy.append(ent[i])
             r.conf.append(conf[i])
             r.gc.push(conf[i])
+            if r.own_gc is not None:
+                r.own_gc.push(conf[i])
             r.hidden.append(hid[i])
             r.logits = logits[i]
             for cp in r.detector.push(r.detok.push(t)):
@@ -478,6 +502,7 @@ class OnlineEngine:
                 detok=parent.detok.clone(),
                 tracker=parent.tracker.clone() if parent.tracker is not None else None,
                 gc=parent.gc.clone(),
+                own_gc=GroupConfidence(self._window),
                 ids=list(parent.ids),
                 entropy=list(parent.entropy),
                 conf=list(parent.conf),
@@ -485,9 +510,11 @@ class OnlineEngine:
                 last_cp=parent.last_cp,
                 prev_mean=parent.prev_mean,
                 logits=parent.logits,
-                last_valid=parent.last_valid,
             )
             if child.tracker is not None:
+                # Own brake evidence: no inherited stability or answer (spacing is kept).
+                child.tracker.stability = 0
+                child.tracker.last_answer = None
                 child.tracker.mark_fork()
             rows.append(child)
             prob.branches.append(child)
@@ -506,7 +533,7 @@ class OnlineEngine:
         others = [
             x
             for x in r.prob.branches
-            if x is not r and (not x.done or (x.result is not None and x.result["answer"]))
+            if x is not r and (not x.done or (x.result is not None and x.result["normalized"]))
         ]
         if not others:
             return
@@ -557,6 +584,9 @@ class OnlineEngine:
             "normalized": normalize_answer(answer),
             "answer_conf": answer_conf,
             "group_conf": r.gc.lowest,
+            "own_group_conf": (
+                r.own_gc.lowest if r.own_gc is not None and r.own_gc.full else r.gc.lowest
+            ),
             "g_reason": own_reason,
             "g_probe": r.g_probe,
             "g_final": own_final + forced_tokens,
@@ -600,6 +630,7 @@ class OnlineEngine:
             return
         i = rows.index(r)
         res, _ = self.prober.answer(batch, [i], [len(r.req.prompt_ids) + len(r.ids)], "forced")
+        r.probe_prompt_tokens += res[0].prompt_tokens
         self._finish(
             r,
             stop="budget_forced",
@@ -621,7 +652,7 @@ class OnlineEngine:
         if mode == "probe_conf":
             c = b["answer_conf"]
             return 1.0 if c is None else float(c)  # a natural finish counts as certain
-        g = b["group_conf"]
+        g = b["own_group_conf"] if mode == "own_group_conf" else b["group_conf"]
         return 0.0 if g is None or math.isnan(g) else float(g)
 
     def _finish_problem(self, prob: _Problem) -> None:

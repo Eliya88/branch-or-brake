@@ -15,7 +15,7 @@ from tiny_model import PADDED_VOCAB, REAL_VOCAB, reference_last_logits, tiny_qwe
 
 from bob.controller.baselines import EagerParams
 from bob.controller.policy import BrakeParams, BranchParams
-from bob.runtime.hf import Runtime
+from bob.runtime.hf import GROWTH_SLACK, Runtime
 from bob.runtime.online import OnlineConfig, OnlineEngine, OnlineRequest
 from bob.signals.checkpoints import DetectorConfig
 from bob.signals.probe import Prober, ProbeResult, normalize_answer
@@ -208,6 +208,40 @@ def test_problem_cap_stops_every_branch(rt, tokenizer):
     assert charged <= 150 + len(bs) * 6  # the step that crosses the cap, plus its probes
 
 
+def test_children_start_their_own_brake_evidence(rt, tokenizer):
+    # Settles early, so the root is stable when it forks. A child that inherited that
+    # stability could brake on its first own probe. It needs K probes of its own.
+    reqs = requests(tokenizer)
+    settle = len(reqs[0].prompt_ids) + 20
+    eng = engine(rt, tokenizer, settle_at=settle, max_new_tokens=200, problem_cap=10**6)
+    (res,) = eng.run(reqs, policy=BRAKE, branch=ALWAYS)
+    check_tree(res)
+    children = res["branches"][1:]
+    assert children
+    for b in children:
+        own = [
+            c for c in b["checkpoints"] if c["position"] > b["fork_len"] and c["probe"] is not None
+        ]
+        if b["stop_reason"] == "brake":
+            assert len(own) >= BRAKE.stability_k
+        first = next((c for c in b["checkpoints"] if c["position"] > b["fork_len"]), None)
+        if first is not None and first["probe"] is not None:
+            assert first["stability"] <= 1
+    for b in res["branches"]:
+        assert b["own_group_conf"] is None or isinstance(b["own_group_conf"], float)
+
+
+def test_own_group_conf_vote(rt, tokenizer):
+    params = BranchParams(**{**ALWAYS.__dict__, "vote_weight": "own_group_conf"})
+    (res,) = engine(rt, tokenizer).run(requests(tokenizer), policy=BRAKE, branch=params)
+    check_tree(res)
+    weights = res["vote"]["weights"]
+    for b in res["branches"]:
+        if b["normalized"] is not None and b["stop_reason"] != "pruned":
+            assert b["own_group_conf"] >= 0
+    assert weights
+
+
 def test_eager_forks_up_to_m_and_votes_unweighted(rt, tokenizer):
     eager = EagerParams(theta=-1.0, max_sequences=4)
     (res,) = engine(rt, tokenizer, max_new_tokens=60).run(
@@ -232,7 +266,7 @@ def test_eviction_of_a_branching_problem(rt, tokenizer):
         tokenizer,
         temperature=0.0,
         max_new_tokens=60,
-        cached_token_cap=2 * (width + 30) + reserve,
+        cached_token_cap=2 * (width + 30 + GROWTH_SLACK) + reserve,
     )
     out = tight.run(reqs, policy=BRAKE, branch=ALWAYS)
     assert sum(r["recomputed_tokens"] for r in out) > 0

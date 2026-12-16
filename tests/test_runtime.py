@@ -176,6 +176,22 @@ def test_long_prefill_allocates_exact_length(rt):
     assert all(layer._k.shape[2] == 600 for layer in plain._layers())
 
 
+def test_growth_slack_is_bounded(rt):
+    from bob.runtime.hf import GROWTH_SLACK
+
+    batch = rt.new_batch()
+    rt.prefill(batch, [rand_ids(1500, 43), rand_ids(900, 44)])
+    assert batch.allocated_tokens() == batch.cached_tokens() == 2 * 1500
+    for t in rand_ids(40, 45):  # the first step grows by 256 columns, not 750
+        rt.decode_step(batch, [t, t])
+        caps = {layer._k.shape[2] for layer in batch._layers()}
+        assert len(caps) == 1
+        cap = caps.pop()
+        assert batch.width <= cap <= batch.width + GROWTH_SLACK
+        assert batch.allocated_tokens() == 2 * cap
+    assert cap == 1792  # 1500 + 256, rounded up to a multiple of 256
+
+
 def test_compact_keeps_reserved_columns(rt, model):
     a, b = rand_ids(30, 41), rand_ids(10, 42)
     batch = rt.new_batch()

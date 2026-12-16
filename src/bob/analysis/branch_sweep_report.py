@@ -11,6 +11,15 @@ they are less noisy than the sweep's single sample per problem. Report the pick 
 the final choice to the pre-registration note: 40 problems at one sample cannot separate
 configurations a few points apart.
 
+The rule favours configurations that barely branch, so the report also gives, per
+configuration: the branched rate, accuracy against the brake reference, oracle accuracy (any
+unpruned branch correct), how often every ballot got the same `group_conf` weight (siblings
+sharing a low-confidence prefix), and the accuracy the same branches would get voting by
+`own_group_conf` instead (recomputed from the logged answers, no new run).
+
+Problems stopped by the problem cap can end slightly over it (the step that crosses it, plus
+forced answers), so the report gives the count of such stops and the largest overshoot.
+
 Timing and memory come from each shard's manifest (the early Gate G3 check).
 
 Output: `<row6a run>/<tag>/analysis/row6a_report.json`.
@@ -27,6 +36,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from bob.aggregate.vote import Ballot, vote
 from bob.analysis.calibrate import ACC_MARGIN, choose
 from bob.grading.grader import Grader
 from bob.orchestration import runinfo
@@ -37,10 +47,38 @@ from bob.orchestration.registry import load_registry_entry
 BRAKE_CONFIG = ("ours", "det+tc_K2_l0.998_g128")
 
 
+def revote(r: dict[str, Any], weight_key: str) -> bool:
+    """Whether the problem's branches, voting with `weight_key` weights, pick a correct
+    answer. Uses each branch's graded `correct` flag."""
+    bs = [b for b in r["branches"] if b["stop_reason"] != "pruned"]
+    ballots = [
+        Ballot(b["branch_id"], b["answer"], b["normalized"], float(b.get(weight_key) or 0.0))
+        for b in bs
+    ]
+    v = vote(ballots)
+    if v.normalized is None:
+        return False
+    return any(b["correct"] for b in bs if b["normalized"] == v.normalized)
+
+
+def same_weights(r: dict[str, Any], weight_key: str = "group_conf") -> bool | None:
+    """Every ballot of a multi-ballot problem has the same weight (None: fewer than 2)."""
+    ws = [
+        b.get(weight_key)
+        for b in r["branches"]
+        if b["stop_reason"] != "pruned" and b["normalized"] is not None
+    ]
+    if len(ws) < 2:
+        return None
+    return all(w == ws[0] for w in ws)
+
+
 def summarize_config(rows: Sequence[dict[str, Any]], n_expected: int, cap: int) -> dict[str, Any]:
     """Metrics of one configuration. Each row is a graded problem result."""
     df = pd.DataFrame(rows)
     processed = df.total_generated + df.probe_prompt_tokens
+    capped = [r for r in rows if any(b.get("cap") == "problem" for b in r["branches"])]
+    multi = [x for x in (same_weights(r) for r in rows) if x is not None]
     return {
         "n": len(df),
         "complete": len(df) == n_expected,
@@ -60,7 +98,11 @@ def summarize_config(rows: Sequence[dict[str, Any]], n_expected: int, cap: int) 
         },
         "stop_reasons": {k: int(v) for k, v in df.stop_reason.value_counts().items()},
         "max_total_generated": int(df.total_generated.max()),
-        "within_problem_cap": bool(df.total_generated.max() <= cap),
+        "n_problem_cap_stops": len(capped),
+        "max_over_problem_cap": max(0, int(df.total_generated.max()) - cap),
+        "n_multi_ballot": len(multi),
+        "same_group_conf_rate": float(np.mean(multi)) if multi else None,
+        "accuracy_own_group_conf_vote": float(np.mean([revote(r, "own_group_conf") for r in rows])),
     }
 
 
@@ -155,6 +197,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 **session_stats(manifests),
             }
         )
+        results[-1]["accuracy_minus_brake"] = results[-1]["accuracy"] - refs["brake"]["accuracy"]
         per_problem += [
             {
                 "config": entry["name"],
@@ -203,7 +246,8 @@ def _table(report: dict[str, Any]) -> str:
         lines.append(
             f"{r['name']:22s} n {r['n']:2d} acc {r['accuracy']:.4f} oracle "
             f"{r['oracle_accuracy']:.4f} tok {r['mean_total_generated']:7.0f} "
-            f"br {r['mean_branches']:.2f} pruned {r['mean_pruned']:.2f} "
+            f"br {r['mean_branches']:.2f} ({r['branched_rate']:.2f}) "
+            f"pruned {r['mean_pruned']:.2f} own-vote {r['accuracy_own_group_conf_vote']:.4f} "
             f"GPU-h {r['gpu_hours']:.2f} peak {r.get('peak_alloc_gib', np.nan):.1f} GiB"
         )
     lines.append("chosen: " + json.dumps(report["chosen"]))
