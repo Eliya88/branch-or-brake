@@ -238,6 +238,11 @@ def _run(cfg, entry, grid, args, todo, out: Path, seed: int, session: dict, flus
     """Run the problems, saving each as it finishes. `session` (timing, memory, tokens) is
     updated and the manifest written after every problem, so a job killed by Slurm still
     leaves its GPU time on record."""
+    # The cache is many per-layer buffers whose sizes change at every fork, merge and
+    # eviction. With the default allocator the first canary (a33a299) ran out of memory at
+    # 20.0 GiB allocated, with 3.2 GiB reserved but fragmented. Must be set before CUDA starts.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    session["cuda_alloc_conf"] = os.environ["PYTORCH_CUDA_ALLOC_CONF"]
     import torch
     from transformers import AutoTokenizer
 
