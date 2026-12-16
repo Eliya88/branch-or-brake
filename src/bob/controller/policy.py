@@ -17,6 +17,15 @@ arm tests an exponential moving average of drift (seeded with the first drift va
 same EMA as `bob.analysis.objective2`) instead of the current value. A checkpoint only
 probes when at least `probe_spacing` tokens passed since the last probe (g in B.4). The
 first probe needs `probe_spacing` tokens from the start of generation.
+
+Branch rule (B.4), checked only when the brake does not fire, at a freshly probed checkpoint:
+    segment entropy statistic >= tau_H  AND  (k < K  OR  confidence < lambda_low)
+    AND active branches < B_max  AND  total branches < max_total_branches
+    AND remaining budget >= R_min  AND  cooldown elapsed
+The remaining budget is the smaller of what the problem cap and the branch's own cap leave.
+The cooldown counts probed checkpoints on the branch since it last forked or was created.
+A root branch that never forked has no cooldown. `BRANCH(n)` asks for
+n = min(n_new, B_max - active, max_total_branches - total) new children.
 """
 
 from __future__ import annotations
@@ -52,6 +61,37 @@ class BrakeParams:
     probe_spacing: int = 128
     template_id: str = "deer"
     reads_think_close: bool = False  # DEER-style: also require `</think>` after the answer
+
+
+ENTROPY_STATS = ("mean", "max", "p90", "last")
+VOTE_WEIGHTS = ("group_conf", "probe_conf", "uniform")
+
+
+@dataclass(frozen=True)
+class BranchParams:
+    """Branch-side parameters (B.4). Defaults are placeholders until row 6a and FREEZE-1."""
+
+    tau_h: float = 1.0  # threshold on the segment entropy statistic (nats)
+    entropy_stat: str = "mean"  # which segment statistic: mean, max, p90 or last
+    lambda_low: float = 0.9  # branch while confidence < lambda_low (lambda_low <= lambda_c)
+    b_max: int = 3  # max concurrent branches per problem
+    n_new: int = 2  # children per fork, the parent keeps decoding
+    max_total_branches: int = 6  # every branch ever created, root included
+    cooldown: int = 2  # probed checkpoints on a branch between its forks
+    r_min: int = 2048  # min remaining budget (tokens) to fork
+    prune_s: float | None = None  # prune when the current group confidence < s (None: off)
+    prune_window: int = 512  # sliding window of the group confidence (tokens)
+    vote_weight: str = "group_conf"  # group_conf, probe_conf (ablation) or uniform
+
+    def __post_init__(self) -> None:
+        if self.entropy_stat not in ENTROPY_STATS:
+            raise ValueError(f"entropy_stat must be one of {ENTROPY_STATS}")
+        if self.vote_weight not in VOTE_WEIGHTS:
+            raise ValueError(f"vote_weight must be one of {VOTE_WEIGHTS}")
+        if not 1 <= self.b_max <= self.max_total_branches:
+            raise ValueError("need 1 <= b_max <= max_total_branches")
+        if self.n_new < 1 or self.cooldown < 0 or self.prune_window < 1:
+            raise ValueError("need n_new >= 1, cooldown >= 0 and prune_window >= 1")
 
 
 @dataclass(frozen=True)
@@ -90,18 +130,39 @@ class SignalState:
     drift: float | None
     drift_stall: int
     drift_ema: float | None = None
+    seg_entropy: float | None = None  # the BranchParams.entropy_stat of the segment
 
 
 @dataclass(frozen=True)
 class BudgetState:
     tokens_used: int  # G_reason + G_probe + G_final so far, all branches
     problem_cap: int | None = None
+    branch_tokens: int = 0  # length of this branch, inherited prefix included
+    branch_cap: int | None = None  # per-branch cap (the CoT max new tokens)
+
+    def remaining(self) -> int | None:
+        left = []
+        if self.problem_cap is not None:
+            left.append(self.problem_cap - self.tokens_used)
+        if self.branch_cap is not None:
+            left.append(self.branch_cap - self.branch_tokens)
+        return min(left) if left else None
+
+
+@dataclass(frozen=True)
+class TreeState:
+    """The problem's branch tree as the controller may see it."""
+
+    active: int  # branches still decoding, this one included
+    total: int  # branches ever created, root included
+    probes_since_fork: int | None  # None: this branch never forked and was never forked
 
 
 @dataclass(frozen=True)
 class Decision:
     action: Action
     reason: str
+    n: int = 0  # new children for BRANCH
 
 
 class SignalTracker:
@@ -114,12 +175,27 @@ class SignalTracker:
         self.last_answer: str | None = None
         self.drift_stall = 0
         self.drift_ema: float | None = None
+        self.probes_since_fork: int | None = None
+
+    def mark_fork(self) -> None:
+        """This branch just forked (as parent) or was just created (as child)."""
+        self.probes_since_fork = 0
+
+    def clone(self) -> SignalTracker:
+        new = SignalTracker(self.params)
+        new.__dict__.update(self.__dict__)
+        return new
 
     def should_probe(self, position: int) -> bool:
         return position - self.last_probe_position >= self.params.probe_spacing
 
     def update(
-        self, position: int, detected_at: int, drift: float | None, probe: ProbeView | None
+        self,
+        position: int,
+        detected_at: int,
+        drift: float | None,
+        probe: ProbeView | None,
+        seg_entropy: float | None = None,
     ) -> SignalState:
         p = self.params
         if drift is not None and not math.isnan(drift):
@@ -132,6 +208,8 @@ class SignalTracker:
             self.drift_stall = self.drift_stall + 1 if hit else 0
         if probe is not None:
             self.last_probe_position = position
+            if self.probes_since_fork is not None:
+                self.probes_since_fork += 1
             if probe.valid and probe.normalized == self.last_answer:
                 self.stability += 1
             elif probe.valid:
@@ -148,15 +226,32 @@ class SignalTracker:
             drift=drift,
             drift_stall=self.drift_stall,
             drift_ema=self.drift_ema,
+            seg_entropy=seg_entropy,
         )
 
 
-def decide(state: SignalState, budget: BudgetState, params: BrakeParams) -> Decision:
-    """Brake-only decision. BRAKE and BRANCH are only decided at freshly probed checkpoints."""
+def decide(
+    state: SignalState,
+    budget: BudgetState,
+    params: BrakeParams,
+    branch: BranchParams | None = None,
+    tree: TreeState | None = None,
+) -> Decision:
+    """BRAKE, BRANCH(n) or CONTINUE. BRAKE and BRANCH are only decided at freshly probed
+    checkpoints. Without `branch` (or `tree`) this is the brake-only policy."""
     if budget.problem_cap is not None and budget.tokens_used >= budget.problem_cap:
         return Decision(Action.CONTINUE, "budget_exhausted")
     if not state.probed or state.probe is None:
         return Decision(Action.CONTINUE, "no_probe")
+    brake = _brake(state, params)
+    if brake.action is Action.BRAKE or branch is None or tree is None:
+        return brake
+    fork = _branch(state, budget, params, branch, tree)
+    return fork if fork is not None else brake
+
+
+def _brake(state: SignalState, params: BrakeParams) -> Decision:
+    assert state.probe is not None
     if state.stability < params.stability_k:
         return Decision(Action.CONTINUE, "unstable")
     if params.reads_think_close and not state.probe.think_close:
@@ -167,3 +262,29 @@ def decide(state: SignalState, budget: BudgetState, params: BrakeParams) -> Deci
     if params.use_drift and state.drift_stall >= params.drift_m:
         return Decision(Action.BRAKE, "stable_drift_stalled")
     return Decision(Action.CONTINUE, "stable_not_confident")
+
+
+def _branch(
+    state: SignalState,
+    budget: BudgetState,
+    params: BrakeParams,
+    branch: BranchParams,
+    tree: TreeState,
+) -> Decision | None:
+    """BRANCH(n) when every gate of the branch rule passes, else None."""
+    h = state.seg_entropy
+    if h is None or math.isnan(h) or h < branch.tau_h:
+        return None
+    conf = state.probe.conf if state.probe is not None else None
+    uncertain = state.stability < params.stability_k or conf is None or conf < branch.lambda_low
+    if not uncertain:
+        return None
+    if tree.active >= branch.b_max or tree.total >= branch.max_total_branches:
+        return None
+    left = budget.remaining()
+    if left is not None and left < branch.r_min:
+        return None
+    if tree.probes_since_fork is not None and tree.probes_since_fork < branch.cooldown:
+        return None
+    n = min(branch.n_new, branch.b_max - tree.active, branch.max_total_branches - tree.total)
+    return Decision(Action.BRANCH, "uncertain_high_entropy", n=n)

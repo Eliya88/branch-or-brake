@@ -37,6 +37,7 @@ very end of its reasoning.
 
 from __future__ import annotations
 
+import copy
 import re
 from bisect import bisect_right
 from collections.abc import Iterable
@@ -110,6 +111,13 @@ class CheckpointDetector:
         self._close_char: int | None = None
         self._last_pos = 0
         self.checkpoints: list[Checkpoint] = []
+
+    def clone(self) -> CheckpointDetector:
+        """An independent copy in the same state (a branch fork)."""
+        new = copy.copy(self)
+        new._ends = list(self._ends)
+        new.checkpoints = list(self.checkpoints)
+        return new
 
     @property
     def n_tokens(self) -> int:

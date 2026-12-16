@@ -32,6 +32,13 @@ class IncrementalDetokenizer:
             ids, skip_special_tokens=self._skip, clean_up_tokenization_spaces=False
         )
 
+    def clone(self) -> IncrementalDetokenizer:
+        """An independent copy in the same state (a branch fork). Shares the tokenizer."""
+        new = IncrementalDetokenizer(self._tok, self._skip)
+        new._ids = list(self._ids)
+        new._prefix_offset, new._read_offset = self._prefix_offset, self._read_offset
+        return new
+
     def push(self, token_id: int) -> str:
         """Append one id and return the text it completes (possibly "")."""
         self._ids.append(int(token_id))

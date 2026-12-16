@@ -1,25 +1,52 @@
-"""Online decoding loop, brake side (spec path P-Online, B.2). Branching comes in P5.
+"""Online decoding loop (spec path P-Online, B.2): brake, Branch-or-Brake and EAGer-style.
 
-One row per (problem, sample). Each step samples a token per row from that row's own
-generator, feeds all rows in one batch, then runs the detector, drift and probes. A
-row stops when the policy brakes, at EOS, or at the token cap (budget stop, B.4).
+One problem per request (a problem and sample). A problem holds one or more branches, and
+the batch unit is a branch row: rows of every running problem are decoded together. Each
+step:
+
+1. Token statistics (entropy, DeepConf confidence) of every row's next-token distribution.
+2. EAGer-style problems fork every row whose entropy is >= theta while the problem holds
+   fewer than M sequences. The child copies the row's cache and draws the same token again
+   from its own generator.
+3. One token per row from that row's own generator, then all rows are fed in one batch.
+4. Detector, drift, segment entropy and probes at the checkpoints that fired. The
+   controller decides BRAKE (the branch ends), BRANCH(n) (n children fork from the current
+   state, the parent keeps decoding) or CONTINUE.
+5. EOS, the per-branch cap, the problem cap (summed over branches, B.6 rule 9) and pruning
+   end branches. Every branch still decoding when the problem cap is hit takes its last
+   valid probe answer, or a forced answer (B.4 Budget stop).
+6. A problem whose branches have all ended is voted (B.4 Vote) and finished.
 
 Order within a step: sample token t from the logits of the previous step, feed it (which
 yields its hidden state and the next logits), push its text to the detector. A checkpoint
-therefore always has the hidden states of every token before `detected_at`.
+therefore always has the hidden states of every token before `detected_at`. A BRANCH fork
+copies the branch as it is at the end of the step (every token up to `detected_at`), so
+children share the parent's prefix and its probe history and differ from their first new
+token on. Each branch samples from its own generator, seeded from (sample seed, problem id,
+branch id), so a branch's trajectory does not depend on the other branches (T11).
 
-With `policy=None` the loop never brakes (plain CoT). `probe_all=True` probes every
-detector checkpoint anyway and discards the result, which is what T1 checks.
+With `policy=None` the loop never brakes (plain CoT, or EAGer-style). `probe_all=True` probes
+every detector checkpoint anyway and discards the result, which is what T1 checks.
 
-The GPU-wide cap counts padded cache columns. A new problem is admitted only when the
-batch would still fit. If the running batch outgrows the cap, the most recently admitted
-row is evicted: its cache is dropped, its tokens and generator are kept, and it is later
-re-admitted by prefilling its prompt plus generated tokens (recomputation is logged, not
-charged, B.6 rule 7).
+The GPU-wide cap counts padded cache columns. A new problem is admitted only when its rows
+would still fit. If the running batch outgrows the cap (a fork is never deferred), every row
+of the most recently admitted problem is evicted: the cache is dropped, tokens and generators
+are kept, and the problem is later re-admitted by prefilling each branch's prompt plus
+generated tokens (recomputation is logged, not charged, B.6 rule 7).
+
+Pruning (B.4 Prune): a branch whose current group confidence (the mean DeepConf confidence of
+its last `prune_window` tokens) falls below `prune_s` is pruned, once it has generated at
+least `prune_window` tokens of its own and only while another branch of the problem is still
+decoding or ended with an answer. Pruned branches count in G_reason and do not vote.
+
+Token accounting per branch (B.6): own tokens are those generated after the fork point, so
+a shared prefix is charged once, to the branch that generated it. Problem totals are sums
+over branches.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -27,22 +54,30 @@ from typing import Any
 import numpy as np
 import torch
 
+from bob.aggregate.vote import Ballot, vote
+from bob.branching.groupconf import GroupConfidence
+from bob.controller.baselines import EagerParams, eager_should_fork
 from bob.controller.policy import (
     Action,
     BrakeParams,
+    BranchParams,
     BudgetState,
     SignalTracker,
+    TreeState,
     decide,
     probe_cost,
     probe_view,
 )
 from bob.grading.extract import last_boxed
+from bob.orchestration.seeding import derive_seed
 from bob.runtime.detokenize import IncrementalDetokenizer
 from bob.runtime.hf import Runtime, make_generator, sample_token
 from bob.signals.checkpoints import CheckpointDetector, DetectorConfig
 from bob.signals.drift import drift as drift_fn
-from bob.signals.probe import THINK_CLOSE, Prober, ProbeResult
+from bob.signals.probe import THINK_CLOSE, Prober, ProbeResult, normalize_answer
 from bob.signals.tokenstats import token_stats
+
+DEFAULT_GROUP_WINDOW = 512
 
 
 @dataclass(frozen=True)
@@ -50,7 +85,7 @@ class OnlineConfig:
     temperature: float = 0.6
     top_p: float = 0.95
     top_k: int = -1
-    max_new_tokens: int = 16_384
+    max_new_tokens: int = 16_384  # per-branch cap
     problem_cap: int | None = None  # default 2 x max_new_tokens (B.6 rule 9)
     drift_layer: int = 21
     cached_token_cap: int = 100_000
@@ -69,19 +104,43 @@ class OnlineRequest:
     prompt_ids: tuple[int, ...]
 
 
-@dataclass
-class _Row:
+@dataclass(eq=False)
+class _Problem:
     req: OnlineRequest
+    branches: list[_Row] = field(default_factory=list)
+    pending: int = 0  # children decided this step, not forked yet
+    result: dict[str, Any] | None = None
+
+    def active(self) -> list[_Row]:
+        return [b for b in self.branches if not b.done]
+
+    def used(self) -> int:
+        return sum(b.used() for b in self.branches)
+
+    @property
+    def done(self) -> bool:
+        return all(b.done for b in self.branches)
+
+
+@dataclass(eq=False)
+class _Row:
+    prob: _Problem
+    branch_id: int
+    parent_id: int | None
+    fork_len: int  # generated tokens inherited from the parent
+    fork_checkpoint: int | None
+    fork_rule: str  # root, branch or eager
     gen: torch.Generator
     detector: CheckpointDetector
     detok: IncrementalDetokenizer
     tracker: SignalTracker | None
+    gc: GroupConfidence
     ids: list[int] = field(default_factory=list)
     entropy: list[float] = field(default_factory=list)
     conf: list[float] = field(default_factory=list)
     hidden: list[torch.Tensor] = field(default_factory=list)  # layer-L states since last cp
     last_cp: int = 0
-    prev_mean: torch.Tensor | None = None
+    prev_mean: np.ndarray | None = None
     logits: torch.Tensor | None = None
     records: list[dict[str, Any]] = field(default_factory=list)
     g_probe: int = 0
@@ -89,8 +148,33 @@ class _Row:
     n_probes: int = 0
     last_valid: ProbeResult | None = None
     done: bool = False
+    charged: int = 0
     result: dict[str, Any] | None = None
     recomputed_tokens: int = 0
+
+    @property
+    def req(self) -> OnlineRequest:
+        return self.prob.req
+
+    def used(self) -> int:
+        """Tokens charged to this branch so far (own sampled tokens and probes)."""
+        return self.charged if self.done else len(self.ids) - self.fork_len + self.g_probe
+
+
+def _entropy_stat(values: Sequence[float], stat: str, last_w: int = 32) -> float:
+    """One segment statistic, the same definitions as `tokenstats.segment_summary`."""
+    if len(values) == 0:
+        return math.nan
+    a = np.asarray(values, dtype=np.float64)
+    if stat == "mean":
+        return float(a.mean())
+    if stat == "max":
+        return float(a.max())
+    if stat == "p90":
+        return float(np.quantile(a, 0.9))
+    if stat == "last":
+        return float(a[-last_w:].mean())
+    raise ValueError(f"unknown entropy statistic {stat!r}")
 
 
 class OnlineEngine:
@@ -109,113 +193,185 @@ class OnlineEngine:
         self.eos_ids = set(eos_ids)
         self.prober = Prober(runtime, tokenizer, eos_ids)
         self.think_close_id = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
+        self._policy: BrakeParams | None = None
+        self._branch: BranchParams | None = None
+        self._eager: EagerParams | None = None
 
     # Admission and eviction --------------------------------------------------------------
 
-    def _footprint_with(self, batch, extra_len: int) -> int:
-        width = max(batch.width, extra_len)
-        return (batch.size + 1) * width + self.prober.reserve_for([self.cfg.template_id])
+    def _reserve(self) -> int:
+        return self.prober.reserve_for([self.cfg.template_id])
 
-    def _admit(self, batch, rows: list[_Row], waiting: list[_Row]) -> None:
-        while waiting and len(rows) < self.cfg.max_rows:
-            row = waiting[0]
-            seq = list(row.req.prompt_ids) + row.ids
-            if rows and self._footprint_with(batch, len(seq)) > self.cfg.cached_token_cap:
+    def _footprint_with(self, batch, extra_len: int, extra_rows: int) -> int:
+        width = max(batch.width, extra_len)
+        return (batch.size + extra_rows) * width + self._reserve()
+
+    def _admit(self, batch, rows: list[_Row], running: list[_Problem], waiting) -> None:
+        while waiting:
+            prob = waiting[0]
+            act = prob.active()
+            seqs = [list(prob.req.prompt_ids) + r.ids for r in act]
+            if rows and len(rows) + len(act) > self.cfg.max_rows:
+                break
+            longest = max(len(s) for s in seqs)
+            if rows and self._footprint_with(batch, longest, len(seqs)) > self.cfg.cached_token_cap:
                 break
             waiting.pop(0)
-            h = self.rt.prefill(batch, [seq])
-            row.logits = self.rt.logits(h)[0]
-            if row.ids:
-                row.recomputed_tokens += len(seq)
-            rows.append(row)
+            logits = self.rt.logits(self.rt.prefill(batch, seqs))
+            for j, r in enumerate(act):
+                r.logits = logits[j]
+                if r.ids:
+                    r.recomputed_tokens += len(seqs[j])
+                rows.append(r)
+            running.append(prob)
 
-    def _evict_if_needed(self, batch, rows: list[_Row], waiting: list[_Row]) -> None:
-        reserve = self.prober.reserve_for([self.cfg.template_id])
-        while len(rows) > 1 and batch.cached_tokens() + reserve > self.cfg.cached_token_cap:
-            victim = rows.pop()  # most recently admitted
-            self.rt.select(batch, list(range(len(rows))))
-            victim.logits = None
+    def _evict_if_needed(self, batch, rows: list[_Row], running: list[_Problem], waiting) -> None:
+        while len(running) > 1 and batch.cached_tokens() + self._reserve() > (
+            self.cfg.cached_token_cap
+        ):
+            victim = running.pop()  # most recently admitted
+            keep = [i for i, r in enumerate(rows) if r.prob is not victim]
+            for r in rows:
+                if r.prob is victim:
+                    r.logits = None
+            self.rt.select(batch, keep)
+            rows[:] = [rows[i] for i in keep]
             waiting.insert(0, victim)
 
     # Main loop ----------------------------------------------------------------------------
 
     def run(
-        self, requests: Sequence[OnlineRequest], policy: BrakeParams | None
+        self,
+        requests: Sequence[OnlineRequest],
+        policy: BrakeParams | None,
+        branch: BranchParams | None = None,
+        eager: EagerParams | None = None,
     ) -> list[dict[str, Any]]:
+        """Brake-only (`policy`), Branch-or-Brake (`policy` and `branch`), EAGer-style
+        (`eager`, no policy) or plain CoT (nothing). One result per request."""
+        if branch is not None and policy is None:
+            raise ValueError("branching needs a brake policy (its probes and stability)")
+        if branch is not None and eager is not None:
+            raise ValueError("Branch-or-Brake and EAGer-style are separate methods")
+        if branch is not None and policy is not None and branch.lambda_low > policy.lambda_c:
+            raise ValueError("need lambda_low <= lambda_c (B.4)")
+        self._policy, self._branch, self._eager = policy, branch, eager
         cfg = self.cfg
-        problem_cap = cfg.problem_cap or 2 * cfg.max_new_tokens
-        all_rows = [
-            _Row(
-                req=r,
-                gen=make_generator(r.sample_seed, self.rt.device),
-                detector=CheckpointDetector(cfg.detector),
-                detok=IncrementalDetokenizer(self.tok),
-                tracker=SignalTracker(policy) if policy is not None else None,
+        window = branch.prune_window if branch is not None else DEFAULT_GROUP_WINDOW
+        problems = []
+        for r in requests:
+            prob = _Problem(r)
+            prob.branches.append(
+                _Row(
+                    prob=prob,
+                    branch_id=0,
+                    parent_id=None,
+                    fork_len=0,
+                    fork_checkpoint=None,
+                    fork_rule="root",
+                    gen=make_generator(r.sample_seed, self.rt.device),
+                    detector=CheckpointDetector(cfg.detector),
+                    detok=IncrementalDetokenizer(self.tok),
+                    tracker=SignalTracker(policy) if policy is not None else None,
+                    gc=GroupConfidence(window),
+                )
             )
-            for r in requests
-        ]
-        waiting = list(all_rows)
+            problems.append(prob)
+        waiting = list(problems)
+        running: list[_Problem] = []
         rows: list[_Row] = []
         batch = self.rt.new_batch()
-        self._admit(batch, rows, waiting)
+        self._admit(batch, rows, running, waiting)
         while rows:
-            toks = [
-                sample_token(r.logits, cfg.temperature, cfg.top_p, cfg.top_k, r.gen) for r in rows
-            ]
-            stats = token_stats(
-                torch.stack([r.logits for r in rows]), torch.tensor(toks, device=self.rt.device)
-            )
-            ent, conf = stats["entropy"].tolist(), stats["conf"].tolist()
-            out = self.rt.decode_step(batch, toks)
-            logits = self.rt.logits(out.hidden[:, -1])
-            hid = out.captured[cfg.drift_layer][:, -1].float()
-            fired: list[tuple[int, Any]] = []
-            for i, (r, t) in enumerate(zip(rows, toks, strict=True)):
-                r.ids.append(t)
-                r.entropy.append(ent[i])
-                r.conf.append(conf[i])
-                r.hidden.append(hid[i])
-                r.logits = logits[i]
-                for cp in r.detector.push(r.detok.push(t)):
-                    fired.append((i, cp))
-            self._handle_checkpoints(batch, rows, fired, policy, problem_cap)
-            for r in rows:
-                if r.done:
-                    continue
-                if r.ids[-1] in self.eos_ids:
-                    self._finish_natural(r)
-                elif len(r.ids) >= cfg.max_new_tokens:
-                    self._finish_budget(batch, rows, r, policy)
+            self._step(batch, rows)
             keep = [i for i, r in enumerate(rows) if not r.done]
             if len(keep) < len(rows):
                 self.rt.select(batch, keep)
-                rows = [rows[i] for i in keep]
-            self._evict_if_needed(batch, rows, waiting)
-            self._admit(batch, rows, waiting)
-        return [r.result for r in all_rows]
+                rows[:] = [rows[i] for i in keep]
+            for prob in running:
+                if prob.done and prob.result is None:
+                    self._finish_problem(prob)
+            running[:] = [p for p in running if p.result is None]
+            self._evict_if_needed(batch, rows, running, waiting)
+            self._admit(batch, rows, running, waiting)
+        return [p.result for p in problems]
 
-    def _segment_drift(self, r: _Row, position: int) -> float:
+    def _step(self, batch, rows: list[_Row]) -> None:
+        cfg = self.cfg
+        stats = token_stats(torch.stack([r.logits for r in rows]))
+        ent, conf = stats["entropy"].tolist(), stats["conf"].tolist()
+        if self._eager is not None:
+            for i in range(len(rows)):  # children are appended, not revisited this step
+                r = rows[i]
+                if eager_should_fork(ent[i], len(r.prob.branches), self._eager):
+                    self._fork(batch, rows, r, 1, "eager", None)
+                    ent.append(ent[i])
+                    conf.append(conf[i])
+        toks = [sample_token(r.logits, cfg.temperature, cfg.top_p, cfg.top_k, r.gen) for r in rows]
+        out = self.rt.decode_step(batch, toks)
+        logits = self.rt.logits(out.hidden[:, -1])
+        hid = out.captured[cfg.drift_layer][:, -1].float()
+        fired: list[tuple[int, Any]] = []
+        for i, (r, t) in enumerate(zip(rows, toks, strict=True)):
+            r.ids.append(t)
+            r.entropy.append(ent[i])
+            r.conf.append(conf[i])
+            r.gc.push(conf[i])
+            r.hidden.append(hid[i])
+            r.logits = logits[i]
+            for cp in r.detector.push(r.detok.push(t)):
+                fired.append((i, cp))
+        forks = self._handle_checkpoints(batch, rows, fired)
+        problem_cap = cfg.problem_cap or 2 * cfg.max_new_tokens
+        for r in list(rows):
+            if r.done:
+                continue
+            if r.ids[-1] in self.eos_ids:
+                self._finish_natural(r)
+            elif len(r.ids) >= cfg.max_new_tokens:
+                self._finish_budget(batch, rows, r, cap="branch")
+        for prob in {id(r.prob): r.prob for r in rows}.values():
+            if not prob.done and prob.used() >= problem_cap:
+                for b in prob.active():
+                    self._finish_budget(batch, rows, b, cap="problem")
+        for r, n, cp_index in forks:
+            r.prob.pending = 0
+            if not r.done:
+                self._fork(batch, rows, r, n, "branch", cp_index)
+        for r in list(rows):
+            if not r.done:
+                self._maybe_prune(r)
+
+    # Checkpoints and decisions ------------------------------------------------------------
+
+    def _segment(self, r: _Row, position: int) -> tuple[float, float]:
+        """Drift and entropy statistic of the segment that ends at `position`."""
         n = position - r.last_cp
-        seg = torch.stack(r.hidden[:n]).mean(dim=0)
+        stat = self._branch.entropy_stat if self._branch is not None else "mean"
+        h = _entropy_stat(r.entropy[r.last_cp : position], stat)
+        seg = torch.stack(r.hidden[:n]).mean(dim=0).cpu().numpy()
         r.hidden = r.hidden[n:]
         r.last_cp = position
-        d = float("nan") if r.prev_mean is None else drift_fn(seg.cpu().numpy(), r.prev_mean)
-        r.prev_mean = seg.cpu().numpy()
-        return d
+        d = math.nan if r.prev_mean is None else drift_fn(seg, r.prev_mean)
+        r.prev_mean = seg
+        return d, h
 
-    def _handle_checkpoints(self, batch, rows, fired, policy, problem_cap) -> None:
+    def _handle_checkpoints(self, batch, rows, fired) -> list[tuple[_Row, int, int]]:
+        """Probe, track and decide. Returns the forks to apply: (row, n children, cp)."""
+        forks: list[tuple[_Row, int, int]] = []
         if not fired:
-            return
-        cfg = self.cfg
-        plan = []  # (row index, checkpoint, drift, wants probe)
+            return forks
+        cfg, policy, branch = self.cfg, self._policy, self._branch
+        problem_cap = cfg.problem_cap or 2 * cfg.max_new_tokens
+        plan = []  # (row index, checkpoint, drift, segment entropy, wants probe)
         for i, cp in fired:
             r = rows[i]
-            d = self._segment_drift(r, cp.position)
+            d, h = self._segment(r, cp.position)
             wants = cfg.probe_all or (r.tracker is not None and r.tracker.should_probe(cp.position))
-            plan.append((i, cp, d, wants))
+            plan.append((i, cp, d, h, wants))
         # One probe batch for every checkpoint that wants one this step. A row that fires
         # two checkpoints in one step is probed at both, and decisions run in order.
-        probe_items = [(i, cp) for i, cp, _, w in plan if w]
+        probe_items = [(i, cp) for i, cp, _, _, w in plan if w]
         results: dict[tuple[int, int], ProbeResult] = {}
         if probe_items:
             res, _ = self.prober.answer(
@@ -226,7 +382,7 @@ class OnlineEngine:
             )
             for (i, cp), pr in zip(probe_items, res, strict=True):
                 results[(i, cp.index)] = pr
-        for i, cp, d, wants in plan:
+        for i, cp, d, h, wants in plan:
             r = rows[i]
             if r.done:
                 continue
@@ -239,52 +395,159 @@ class OnlineEngine:
                 "trigger_text": cp.trigger_text,
                 "segment_tokens": cp.segment_tokens,
                 "drift": d,
+                "seg_entropy": h,
                 "probe": asdict(pr) if pr is not None else None,
             }
-            if r.tracker is not None:
-                view = probe_view(pr) if pr is not None else None
-                if pr is not None:
-                    r.g_probe += probe_cost(pr, policy)
-                    r.probe_prompt_tokens += pr.prompt_tokens
-                    r.n_probes += 1
-                    if pr.is_valid():
-                        r.last_valid = pr
-                state = r.tracker.update(cp.position, cp.detected_at, d, view)
-                used = len(r.ids) + r.g_probe
-                decision = decide(state, BudgetState(used, problem_cap), policy)
-                record.update(
-                    stability=state.stability,
-                    drift_stall=state.drift_stall,
-                    decision=decision.action.value,
-                    reason=decision.reason,
+            r.records.append(record)
+            if r.tracker is None:
+                continue
+            view = probe_view(pr) if pr is not None else None
+            if pr is not None:
+                r.g_probe += probe_cost(pr, policy)
+                r.probe_prompt_tokens += pr.prompt_tokens
+                r.n_probes += 1
+                if pr.is_valid():
+                    r.last_valid = pr
+            state = r.tracker.update(cp.position, cp.detected_at, d, view, seg_entropy=h)
+            prob = r.prob
+            budget = BudgetState(
+                prob.used(), problem_cap, branch_tokens=len(r.ids), branch_cap=cfg.max_new_tokens
+            )
+            tree = None
+            if branch is not None:
+                tree = TreeState(
+                    active=len(prob.active()) + prob.pending,
+                    total=len(prob.branches) + prob.pending,
+                    probes_since_fork=r.tracker.probes_since_fork,
                 )
-                r.records.append(record)
-                if decision.action is Action.BRAKE:
-                    self._finish(
-                        r,
-                        stop="brake",
-                        answer=pr.answer,
-                        g_reason=cp.detected_at,
-                        g_final=0,
-                        stop_position=cp.position,
-                    )
-            else:
-                r.records.append(record)
+            decision = decide(state, budget, policy, branch, tree)
+            record.update(
+                stability=state.stability,
+                drift_stall=state.drift_stall,
+                decision=decision.action.value,
+                reason=decision.reason,
+            )
+            if decision.action is Action.BRAKE:
+                self._finish(
+                    r,
+                    stop="brake",
+                    answer=pr.answer,
+                    answer_conf=pr.conf_geo,
+                    own_reason=cp.detected_at - r.fork_len,
+                    own_final=0,
+                    stop_position=cp.position,
+                )
+            elif decision.action is Action.BRANCH:
+                record["n_new"] = decision.n
+                prob.pending += decision.n
+                forks.append((r, decision.n, cp.index))
+        return forks
 
-    def _finish(self, r: _Row, *, stop: str, answer, g_reason: int, g_final: int, **extra) -> None:
+    # Branch operations --------------------------------------------------------------------
+
+    def _fork(self, batch, rows: list[_Row], parent: _Row, n: int, rule: str, cp_index) -> None:
+        """Append n children of `parent` to the batch and the problem (parent keeps going)."""
+        self.rt.fork(batch, rows.index(parent), n)
+        prob = parent.prob
+        for _ in range(n):
+            bid = len(prob.branches)
+            child = _Row(
+                prob=prob,
+                branch_id=bid,
+                parent_id=parent.branch_id,
+                fork_len=len(parent.ids),
+                fork_checkpoint=cp_index,
+                fork_rule=rule,
+                gen=make_generator(
+                    derive_seed(prob.req.sample_seed, prob.req.problem_id, bid), self.rt.device
+                ),
+                detector=parent.detector.clone(),
+                detok=parent.detok.clone(),
+                tracker=parent.tracker.clone() if parent.tracker is not None else None,
+                gc=parent.gc.clone(),
+                ids=list(parent.ids),
+                entropy=list(parent.entropy),
+                conf=list(parent.conf),
+                hidden=list(parent.hidden),
+                last_cp=parent.last_cp,
+                prev_mean=parent.prev_mean,
+                logits=parent.logits,
+                last_valid=parent.last_valid,
+            )
+            if child.tracker is not None:
+                child.tracker.mark_fork()
+            rows.append(child)
+            prob.branches.append(child)
+        if parent.tracker is not None:
+            parent.tracker.mark_fork()
+
+    def _maybe_prune(self, r: _Row) -> None:
+        b = self._branch
+        if b is None or b.prune_s is None:
+            return
+        if len(r.ids) - r.fork_len < b.prune_window:
+            return
+        cur = r.gc.current
+        if cur is None or cur >= b.prune_s:
+            return
+        others = [
+            x
+            for x in r.prob.branches
+            if x is not r and (not x.done or (x.result is not None and x.result["answer"]))
+        ]
+        if not others:
+            return
+        own_reason, own_final = self._split(r)
+        self._finish(
+            r,
+            stop="pruned",
+            answer=None,
+            answer_conf=None,
+            own_reason=own_reason,
+            own_final=own_final,
+            prune_conf=cur,
+        )
+
+    # Ending branches and problems ---------------------------------------------------------
+
+    def _split(self, r: _Row) -> tuple[int, int]:
+        """Own reasoning and conclusion tokens: up to and after `</think>`."""
+        n = len(r.ids)
+        try:
+            end = r.ids.index(self.think_close_id) + 1
+        except ValueError:
+            end = n
+        return max(0, end - r.fork_len), n - max(end, r.fork_len)
+
+    def _finish(
+        self,
+        r: _Row,
+        *,
+        stop: str,
+        answer,
+        answer_conf,
+        own_reason: int,
+        own_final: int,
+        forced_tokens: int = 0,
+        **extra,
+    ) -> None:
         r.done = True
+        r.charged = own_reason + own_final + forced_tokens + r.g_probe
         r.result = {
-            "problem_id": r.req.problem_id,
-            "seed": r.req.seed,
-            "sample_idx": r.req.sample_idx,
-            "sample_seed": r.req.sample_seed,
-            "prompt_tokens": len(r.req.prompt_ids),
+            "branch_id": r.branch_id,
+            "parent_id": r.parent_id,
+            "fork_len": r.fork_len,
+            "fork_checkpoint": r.fork_checkpoint,
+            "fork_rule": r.fork_rule,
             "stop_reason": stop,
             "answer": answer,
-            "g_reason": g_reason,
+            "normalized": normalize_answer(answer),
+            "answer_conf": answer_conf,
+            "group_conf": r.gc.lowest,
+            "g_reason": own_reason,
             "g_probe": r.g_probe,
-            "g_final": g_final,
-            "total_generated": g_reason + r.g_probe + g_final,
+            "g_final": own_final + forced_tokens,
+            "forced_tokens": forced_tokens,
             "probe_prompt_tokens": r.probe_prompt_tokens,
             "n_probes": r.n_probes,
             "gen_ids": list(r.ids),
@@ -297,29 +560,29 @@ class OnlineEngine:
         }
 
     def _finish_natural(self, r: _Row) -> None:
-        try:
-            g_reason = r.ids.index(self.think_close_id) + 1
-        except ValueError:
-            g_reason = len(r.ids)
+        own_reason, own_final = self._split(r)
         box = last_boxed(r.detector.text)
         self._finish(
             r,
             stop="eos",
             answer=None if box is None else f"\\boxed{{{box}}}",
-            g_reason=g_reason,
-            g_final=len(r.ids) - g_reason,
+            answer_conf=None,
+            own_reason=own_reason,
+            own_final=own_final,
         )
 
-    def _finish_budget(self, batch, rows, r: _Row, policy) -> None:
-        """Token cap reached: last valid probe answer, else a forced answer (B.4)."""
-        try:
-            g_reason = r.ids.index(self.think_close_id) + 1
-        except ValueError:
-            g_reason = len(r.ids)
-        g_final = len(r.ids) - g_reason
+    def _finish_budget(self, batch, rows, r: _Row, cap: str) -> None:
+        """A cap was reached: last valid probe answer, else a forced answer (B.4)."""
+        own_reason, own_final = self._split(r)
         if r.last_valid is not None:
             self._finish(
-                r, stop="budget", answer=r.last_valid.answer, g_reason=g_reason, g_final=g_final
+                r,
+                stop="budget",
+                answer=r.last_valid.answer,
+                answer_conf=r.last_valid.conf_geo,
+                own_reason=own_reason,
+                own_final=own_final,
+                cap=cap,
             )
             return
         i = rows.index(r)
@@ -328,6 +591,64 @@ class OnlineEngine:
             r,
             stop="budget_forced",
             answer=res[0].answer,
-            g_reason=g_reason,
-            g_final=g_final + res[0].tokens,
+            answer_conf=res[0].conf_geo,
+            own_reason=own_reason,
+            own_final=own_final,
+            forced_tokens=res[0].tokens,
+            cap=cap,
         )
+
+    def _weight(self, b: dict[str, Any]) -> float:
+        """Vote weight of a finished branch (B.4 Vote)."""
+        if self._eager is not None:
+            return 1.0  # EAGer-style: unweighted majority
+        mode = self._branch.vote_weight if self._branch is not None else "group_conf"
+        if mode == "uniform":
+            return 1.0
+        if mode == "probe_conf":
+            c = b["answer_conf"]
+            return 1.0 if c is None else float(c)  # a natural finish counts as certain
+        g = b["group_conf"]
+        return 0.0 if g is None or math.isnan(g) else float(g)
+
+    def _finish_problem(self, prob: _Problem) -> None:
+        bs = [b.result for b in prob.branches]
+        root = bs[0]
+        ballots = [
+            Ballot(b["branch_id"], b["answer"], b["normalized"], self._weight(b))
+            for b in bs
+            if b["stop_reason"] != "pruned"
+        ]
+        v = vote(ballots)
+        single = len(bs) == 1
+        g_reason = sum(b["g_reason"] for b in bs)
+        g_probe = sum(b["g_probe"] for b in bs)
+        g_final = sum(b["g_final"] for b in bs)
+        req = prob.req
+        prob.result = {
+            "problem_id": req.problem_id,
+            "seed": req.seed,
+            "sample_idx": req.sample_idx,
+            "sample_seed": req.sample_seed,
+            "prompt_tokens": len(req.prompt_ids),
+            "stop_reason": root["stop_reason"] if single else "vote",
+            "answer": root["answer"] if single else v.answer,
+            "g_reason": g_reason,
+            "g_probe": g_probe,
+            "g_final": g_final,
+            "total_generated": g_reason + g_probe + g_final,
+            "probe_prompt_tokens": sum(b["probe_prompt_tokens"] for b in bs),
+            "n_probes": sum(b["n_probes"] for b in bs),
+            "gen_ids": root["gen_ids"],
+            "text": root["text"],
+            "entropy": root["entropy"],
+            "conf": root["conf"],
+            "checkpoints": root["checkpoints"],
+            "recomputed_tokens": sum(b["recomputed_tokens"] for b in bs),
+            "n_branches": len(bs),
+            "n_pruned": sum(b["stop_reason"] == "pruned" for b in bs),
+            "vote": {"margin": v.margin, "n_ballots": v.n_ballots, "weights": v.weights},
+            "branches": bs,
+        }
+        if single and "stop_position" in root:
+            prob.result["stop_position"] = root["stop_position"]
