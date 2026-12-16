@@ -10,7 +10,11 @@ package may import grading or label code (T6 checks this statically).
 Brake rule (B.4): at a checkpoint that ran a fresh probe,
     stability >= K  AND  (confidence >= lambda_c  OR  drift stalled for m segments)
 where stability counts consecutive identical, non-empty, non-hedged normalized answers over
-probed checkpoints, and a segment is stalled when its drift < delta_d. A checkpoint only
+probed checkpoints, and a segment is stalled when its drift < delta_d. With
+`drift_above=True` the drift arm counts segments with drift > delta_d instead (P3 found
+that high drift, not low, goes with safe stops on the pilot). With `drift_ema=True` the
+arm tests an exponential moving average of drift (seeded with the first drift value, the
+same EMA as `bob.analysis.objective2`) instead of the current value. A checkpoint only
 probes when at least `probe_spacing` tokens passed since the last probe (g in B.4). The
 first probe needs `probe_spacing` tokens from the start of generation.
 """
@@ -20,6 +24,10 @@ from __future__ import annotations
 import enum
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from bob.signals.probe_result import ProbeResult
 
 
 class Action(enum.StrEnum):
@@ -38,6 +46,9 @@ class BrakeParams:
     use_drift: bool = True
     drift_delta: float = 0.05
     drift_m: int = 2
+    drift_above: bool = False  # drift arm fires on drift > delta_d instead of < delta_d
+    drift_ema: bool = False  # drift arm tests the drift EMA instead of the current drift
+    drift_ema_alpha: float = 0.3
     probe_spacing: int = 128
     template_id: str = "deer"
     reads_think_close: bool = False  # DEER-style: also require `</think>` after the answer
@@ -53,6 +64,22 @@ class ProbeView:
     think_close: bool
 
 
+def probe_view(res: ProbeResult) -> ProbeView:
+    return ProbeView(
+        normalized=res.normalized,
+        valid=res.is_valid(),
+        conf=res.conf_geo,
+        think_close=res.think_close,
+    )
+
+
+def probe_cost(res: ProbeResult, params: BrakeParams | None) -> int:
+    """Tokens a policy is charged for one probe (B.6 rule 2)."""
+    if params is not None and params.reads_think_close:
+        return res.tokens
+    return res.answer_tokens
+
+
 @dataclass(frozen=True)
 class SignalState:
     position: int
@@ -62,6 +89,7 @@ class SignalState:
     stability: int
     drift: float | None
     drift_stall: int
+    drift_ema: float | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +113,7 @@ class SignalTracker:
         self.stability = 0
         self.last_answer: str | None = None
         self.drift_stall = 0
+        self.drift_ema: float | None = None
 
     def should_probe(self, position: int) -> bool:
         return position - self.last_probe_position >= self.params.probe_spacing
@@ -94,7 +123,13 @@ class SignalTracker:
     ) -> SignalState:
         p = self.params
         if drift is not None and not math.isnan(drift):
-            self.drift_stall = self.drift_stall + 1 if drift < p.drift_delta else 0
+            if self.drift_ema is None:
+                self.drift_ema = drift
+            else:
+                self.drift_ema += p.drift_ema_alpha * (drift - self.drift_ema)
+            x = self.drift_ema if p.drift_ema else drift
+            hit = x > p.drift_delta if p.drift_above else x < p.drift_delta
+            self.drift_stall = self.drift_stall + 1 if hit else 0
         if probe is not None:
             self.last_probe_position = position
             if probe.valid and probe.normalized == self.last_answer:
@@ -112,6 +147,7 @@ class SignalTracker:
             stability=self.stability,
             drift=drift,
             drift_stall=self.drift_stall,
+            drift_ema=self.drift_ema,
         )
 
 

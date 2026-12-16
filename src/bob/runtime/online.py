@@ -31,9 +31,10 @@ from bob.controller.policy import (
     Action,
     BrakeParams,
     BudgetState,
-    ProbeView,
     SignalTracker,
     decide,
+    probe_cost,
+    probe_view,
 )
 from bob.grading.extract import last_boxed
 from bob.runtime.detokenize import IncrementalDetokenizer
@@ -66,22 +67,6 @@ class OnlineRequest:
     sample_idx: int
     sample_seed: int
     prompt_ids: tuple[int, ...]
-
-
-def probe_view(res: ProbeResult) -> ProbeView:
-    return ProbeView(
-        normalized=res.normalized,
-        valid=res.is_valid(),
-        conf=res.conf_geo,
-        think_close=res.think_close,
-    )
-
-
-def probe_cost(res: ProbeResult, params: BrakeParams | None) -> int:
-    """Tokens a policy is charged for one probe (B.6 rule 2)."""
-    if params is not None and params.reads_think_close:
-        return res.tokens
-    return res.answer_tokens
 
 
 @dataclass

@@ -32,6 +32,7 @@ import torch
 from bob.grading.extract import answer_char_span, rewrap_probe_answer
 from bob.runtime.detokenize import IncrementalDetokenizer
 from bob.runtime.hf import Runtime, SeqBatch
+from bob.signals.probe_result import ProbeResult
 from bob.signals.tokenstats import entropy
 
 THINK_CLOSE = "</think>"
@@ -62,25 +63,6 @@ TEMPLATES = {
 
 # Dynasor-style hedge check on the probe answer (to confirm on the pilot).
 _HEDGE_RE = re.compile(r"\b(wait|hmm|not sure|unsure|maybe|perhaps)\b|\?", re.IGNORECASE)
-
-
-@dataclass
-class ProbeResult:
-    template_id: str
-    generated: str  # text the model produced after the template (plus "{" if the template
-    # opened the brace)
-    answer: str | None  # re-wrapped `\boxed{...}`, None if no balanced brace
-    normalized: str | None
-    conf_geo: float | None
-    conf_min: float | None
-    hedge: bool
-    think_close: bool
-    answer_tokens: int  # generated tokens up to and including the closing brace
-    tokens: int  # all generated tokens, including the `</think>` check
-    prompt_tokens: int  # inserted template tokens
-
-    def is_valid(self) -> bool:
-        return self.answer is not None and bool(self.normalized) and not self.hedge
 
 
 def normalize_answer(boxed: str | None) -> str | None:
