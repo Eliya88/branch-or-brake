@@ -28,7 +28,8 @@ branch id), so a branch's trajectory does not depend on the other branches (T11)
 With `policy=None` the loop never brakes (plain CoT, or EAGer-style). `probe_all=True` probes
 every detector checkpoint anyway and discards the result, which is what T1 checks.
 
-The GPU-wide cap counts padded cache columns. A new problem is admitted only when its rows
+The GPU-wide cap counts padded cache columns. Probes copy their rows' prefixes, in micro-batches
+of at most `probe_token_cap` prefix tokens, so they add at most about that much on top. A new problem is admitted only when its rows
 would still fit. If the running batch outgrows the cap (a fork is never deferred), every row
 of the most recently admitted problem is evicted: the cache is dropped, tokens and generators
 are kept, and the problem is later re-admitted by prefilling each branch's prompt plus
@@ -47,7 +48,7 @@ over branches.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -56,6 +57,7 @@ import torch
 
 from bob.aggregate.vote import Ballot, vote
 from bob.branching.groupconf import GroupConfidence
+from bob.branching.stats import segment_stat
 from bob.controller.baselines import EagerParams, eager_should_fork
 from bob.controller.policy import (
     Action,
@@ -89,6 +91,10 @@ class OnlineConfig:
     problem_cap: int | None = None  # default 2 x max_new_tokens (B.6 rule 9)
     drift_layer: int = 21
     cached_token_cap: int = 100_000
+    # Prefix tokens copied per probe micro-batch (None: all of a step's probes in one batch).
+    # A probe copies its row's whole prefix, so peak cache is about cached_token_cap plus
+    # this. A probe longer than the cap still runs, alone.
+    probe_token_cap: int | None = None
     max_rows: int = 64
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     template_id: str = "deer"
@@ -161,20 +167,23 @@ class _Row:
         return self.charged if self.done else len(self.ids) - self.fork_len + self.g_probe
 
 
-def _entropy_stat(values: Sequence[float], stat: str, last_w: int = 32) -> float:
-    """One segment statistic, the same definitions as `tokenstats.segment_summary`."""
-    if len(values) == 0:
-        return math.nan
-    a = np.asarray(values, dtype=np.float64)
-    if stat == "mean":
-        return float(a.mean())
-    if stat == "max":
-        return float(a.max())
-    if stat == "p90":
-        return float(np.quantile(a, 0.9))
-    if stat == "last":
-        return float(a[-last_w:].mean())
-    raise ValueError(f"unknown entropy statistic {stat!r}")
+def _probe_chunks(items: Sequence[tuple], cap: int | None) -> list[list[tuple]]:
+    """Split probe items (row, checkpoint, prefix length) into micro-batches whose prefix
+    lengths sum to at most `cap`, in order. An item longer than `cap` gets its own batch."""
+    if cap is None:
+        return [list(items)] if items else []
+    chunks: list[list[tuple]] = []
+    cur: list[tuple] = []
+    total = 0
+    for it in items:
+        if cur and total + it[-1] > cap:
+            chunks.append(cur)
+            cur, total = [], 0
+        cur.append(it)
+        total += it[-1]
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 class OnlineEngine:
@@ -246,9 +255,12 @@ class OnlineEngine:
         policy: BrakeParams | None,
         branch: BranchParams | None = None,
         eager: EagerParams | None = None,
+        on_result: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Brake-only (`policy`), Branch-or-Brake (`policy` and `branch`), EAGer-style
-        (`eager`, no policy) or plain CoT (nothing). One result per request."""
+        (`eager`, no policy) or plain CoT (nothing). One result per request, in request
+        order. `on_result` gets each problem's result as soon as it finishes, so a driver
+        can save it before the rest of the batch is done."""
         if branch is not None and policy is None:
             raise ValueError("branching needs a brake policy (its probes and stability)")
         if branch is not None and eager is not None:
@@ -291,6 +303,8 @@ class OnlineEngine:
             for prob in running:
                 if prob.done and prob.result is None:
                     self._finish_problem(prob)
+                    if on_result is not None:
+                        on_result(prob.result)
             running[:] = [p for p in running if p.result is None]
             self._evict_if_needed(batch, rows, running, waiting)
             self._admit(batch, rows, running, waiting)
@@ -348,7 +362,7 @@ class OnlineEngine:
         """Drift and entropy statistic of the segment that ends at `position`."""
         n = position - r.last_cp
         stat = self._branch.entropy_stat if self._branch is not None else "mean"
-        h = _entropy_stat(r.entropy[r.last_cp : position], stat)
+        h = segment_stat(r.entropy[r.last_cp : position], stat)
         seg = torch.stack(r.hidden[:n]).mean(dim=0).cpu().numpy()
         r.hidden = r.hidden[n:]
         r.last_cp = position
@@ -371,16 +385,15 @@ class OnlineEngine:
             plan.append((i, cp, d, h, wants))
         # One probe batch for every checkpoint that wants one this step. A row that fires
         # two checkpoints in one step is probed at both, and decisions run in order.
-        probe_items = [(i, cp) for i, cp, _, _, w in plan if w]
+        probe_items = [
+            (i, cp, len(rows[i].req.prompt_ids) + cp.position) for i, cp, _, _, w in plan if w
+        ]
         results: dict[tuple[int, int], ProbeResult] = {}
-        if probe_items:
+        for chunk in _probe_chunks(probe_items, cfg.probe_token_cap):
             res, _ = self.prober.answer(
-                batch,
-                [i for i, _ in probe_items],
-                [len(rows[i].req.prompt_ids) + cp.position for i, cp in probe_items],
-                cfg.template_id,
+                batch, [i for i, _, _ in chunk], [n for _, _, n in chunk], cfg.template_id
             )
-            for (i, cp), pr in zip(probe_items, res, strict=True):
+            for (i, cp, _), pr in zip(chunk, res, strict=True):
                 results[(i, cp.index)] = pr
         for i, cp, d, h, wants in plan:
             r = rows[i]

@@ -1,0 +1,28 @@
+# Row 6a (spec D, P3): online branch calibration sweep on 40 pilot MATH-train level 4-5
+# problems, 1 sample each, the same seed for every configuration (paired). At most 4
+# configurations each for Branch-or-Brake and the EAGer-style baseline, placed label-free
+# by bob.analysis.branch_grid. Run by bob.orchestration.branch_sweep, one array task per
+# (configuration, shard).
+run_id: row6a-branch-sweep
+spec_row: "6a"
+method: branch-sweep
+backend: hf
+model:
+  id: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+  revision: 916b56a44061fd5cd7d6a8fb632557ed4f724f60
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: pilot
+  limit: 40
+  levels: [4, 5]
+  subset_seed: 0
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_new_tokens: 16384
+  n_samples: 1
+  seeds: [0]
+prompt_template_id: r1-math-v1
+shards: 2
+notes: Pilot problems only. Thresholds chosen here go into FREEZE-1.

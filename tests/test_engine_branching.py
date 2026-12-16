@@ -62,8 +62,10 @@ class StubProber(Prober):
     def __init__(self, *args, settle_at, **kwargs):
         super().__init__(*args, **kwargs)
         self.settle_at = settle_at
+        self.calls: list[list[int]] = []  # prefix lengths of each answer() call
 
     def answer(self, batch, rows, lengths, template_id="deer", with_eat=False):
+        self.calls.append(list(lengths))
         out = []
         for n in lengths:
             settled = n >= self.settle_at and template_id != "forced"
@@ -238,3 +240,23 @@ def test_eviction_of_a_branching_problem(rt, tokenizer):
         check_tree(b)
         assert [x["gen_ids"] for x in a["branches"]] == [x["gen_ids"] for x in b["branches"]]
         assert a["answer"] == b["answer"]
+
+
+def test_probe_micro_batches_and_on_result(rt, tokenizer):
+    reqs = requests(tokenizer, n=3)
+    whole = engine(rt, tokenizer, temperature=0.0)
+    ref = whole.run(reqs, policy=BRAKE, branch=ALWAYS)
+    assert max(len(c) for c in whole.prober.calls) > 1  # several probes shared a step
+    cap = max(len(r.prompt_ids) for r in reqs) + 40
+    split = engine(rt, tokenizer, temperature=0.0, probe_token_cap=cap)
+    seen = []
+    out = split.run(reqs, policy=BRAKE, branch=ALWAYS, on_result=seen.append)
+    for lengths in split.prober.calls:
+        assert len(lengths) == 1 or sum(lengths) <= cap
+    assert sorted(r["problem_id"] for r in seen) == [r.problem_id for r in reqs]
+    assert all(any(s is o for s in seen) for o in out)
+    for a, b in zip(ref, out, strict=True):
+        assert [x["gen_ids"] for x in a["branches"]] == [x["gen_ids"] for x in b["branches"]]
+        assert [x["checkpoints"] for x in a["branches"]] == [
+            x["checkpoints"] for x in b["branches"]
+        ]

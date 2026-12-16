@@ -1,0 +1,256 @@
+"""Row 6a: the label-free grid, the sweep's task layout, memory guard and result files."""
+
+import json
+import math
+import random
+
+import numpy as np
+import pytest
+
+from bob.analysis.branch_grid import (
+    BRAKE_PICK,
+    EAGER_M,
+    build_grid,
+    fire_rate,
+    load_config,
+    probed_checkpoints,
+    theta_for_rate,
+    uncertain,
+)
+from bob.analysis.branch_sweep_report import summarize_config
+from bob.branching.groupconf import GroupConfidence
+from bob.branching.stats import lowest_group_conf, segment_stat
+from bob.controller.policy import (
+    Action,
+    BranchParams,
+    BudgetState,
+    ProbeView,
+    SignalState,
+    TreeState,
+    decide,
+)
+from bob.orchestration.branch_sweep import (
+    CACHED_TOKEN_CAP,
+    check_memory,
+    sanitize,
+    split_arrays,
+    task_split,
+)
+from bob.orchestration.registry import load_registry_entry
+
+
+def test_segment_stat():
+    v = [0.0, 1.0, 2.0, 3.0]
+    assert segment_stat(v, "mean") == 1.5
+    assert segment_stat(v, "max") == 3.0
+    assert segment_stat(v, "p90") == pytest.approx(np.quantile(v, 0.9))
+    assert segment_stat(v, "last", last_w=2) == 2.5
+    assert math.isnan(segment_stat([], "mean"))
+    with pytest.raises(ValueError):
+        segment_stat(v, "median")
+
+
+@pytest.mark.parametrize("n,window", [(0, 4), (3, 4), (4, 4), (50, 7), (200, 16)])
+def test_lowest_group_conf_matches_streaming(n, window):
+    rng = np.random.default_rng(n)
+    conf = rng.uniform(0, 20, n)
+    gc = GroupConfidence(window)
+    for c in conf:
+        gc.push(float(c))
+    got = lowest_group_conf(conf, window)
+    if n == 0:
+        assert math.isnan(got) and math.isnan(gc.lowest)
+    else:
+        assert got == pytest.approx(gc.lowest)
+
+
+def test_uncertain_matches_the_branch_gate():
+    rng = random.Random(0)
+    branch = BranchParams(tau_h=-1.0, lambda_low=0.9, r_min=0)
+    tree = TreeState(active=1, total=1, probes_since_fork=None)
+    for _ in range(500):
+        k = rng.randint(0, 4)
+        conf = rng.choice([None, rng.random(), 0.95, 0.999])
+        tc = rng.random() < 0.5
+        view = ProbeView(normalized="1", valid=conf is not None, conf=conf, think_close=tc)
+        state = SignalState(1, 1, True, view, k, None, 0, seg_entropy=0.0)
+        d = decide(state, BudgetState(0), BRAKE_PICK, branch, tree)
+        if d.action is Action.BRAKE:
+            continue
+        assert (d.action is Action.BRANCH) == uncertain(k, conf, BRAKE_PICK.stability_k, 0.9)
+
+
+def _probe(answer, conf, think_close=True):
+    return {
+        "template_id": "deer",
+        "generated": answer,
+        "answer": None if answer is None else f"\\boxed{{{answer}}}",
+        "normalized": answer,
+        "conf_geo": conf,
+        "conf_min": conf,
+        "hedge": False,
+        "think_close": think_close,
+        "answer_tokens": 3,
+        "tokens": 6,
+        "prompt_tokens": 7,
+    }
+
+
+def _rec(pos, answer, conf, detector=True):
+    return {
+        "position": pos,
+        "detected_at": pos + 2,
+        "is_detector": detector,
+        "probes": {"deer": _probe(answer, conf)},
+    }
+
+
+def test_probed_checkpoints_follow_spacing_and_stop_at_the_brake():
+    entropy = np.arange(1000, dtype=np.float64)
+    records = [
+        _rec(100, "1", 0.5),  # skipped: spacing 128 not reached
+        _rec(150, "1", 0.5),  # probed, k = 1
+        _rec(200, "2", 0.5, detector=False),  # grid record, ignored
+        _rec(300, "2", 0.999),  # probed, k = 1 (answer changed)
+        _rec(450, "2", 0.999),  # probed, k = 2, confident, think_close: brake
+        _rec(600, "2", 0.999),
+    ]
+    pts = probed_checkpoints(records, entropy, BRAKE_PICK)
+    assert [p["position"] for p in pts] == [150, 300]
+    assert pts[0]["h"] == pytest.approx(entropy[100:150].mean())  # since the last detector cp
+    assert pts[1]["h"] == pytest.approx(entropy[150:300].mean())
+    assert [p["stability"] for p in pts] == [1, 1]
+    assert pts[1]["conf"] == 0.999
+
+
+def test_theta_for_rate_matches_the_count():
+    rng = np.random.default_rng(0)
+    pooled = rng.exponential(0.3, 10_000)
+    n_traces = 10
+    for rate in (0.5, 3.0, 25.0):
+        theta = theta_for_rate(pooled, n_traces, rate)
+        assert (pooled >= theta).sum() == round(rate * n_traces)
+    assert (pooled >= theta_for_rate(pooled, n_traces, 0.0)).sum() == 0
+
+
+def _points(n=400, seed=0):
+    rng = random.Random(seed)
+    return [
+        {
+            "position": i,
+            "h": rng.uniform(0, 2),
+            "stability": rng.randint(0, 3),
+            "conf": rng.choice([None, rng.random(), 0.95]),
+        }
+        for i in range(n)
+    ]
+
+
+def test_build_grid_shape_and_rate_matching():
+    pts = _points()
+    pooled = np.random.default_rng(1).exponential(0.4, 50_000)
+    lowest = np.linspace(5, 15, 101)
+    grid = build_grid(pts, pooled, lowest, n_traces=20)
+    tau = grid["tau_h"]
+    assert tau["q50"] < tau["q75"] < tau["q90"]
+    rate = grid["fire_rate_per_trace"]
+    assert rate["q50"] > rate["q75"] > rate["q90"] > 0
+    assert rate["q75"] == fire_rate(pts, 20, tau["q75"], 0.9)
+    for name, theta in grid["eager_theta"].items():
+        assert (pooled >= theta).sum() == round(rate[name] * 20)
+    assert grid["prune_s"] == pytest.approx(6.0)
+    names = [c["name"] for c in grid["configs"]]
+    assert sum(c["method"] == "bob" for c in grid["configs"]) == 4
+    assert sum(c["method"] == "eager" for c in grid["configs"]) == 4
+    assert len(set(names)) == 8
+    for c in grid["configs"]:
+        b, e = load_config(c)
+        if c["method"] == "bob":
+            assert e is None and b.lambda_low <= BRAKE_PICK.lambda_c
+        else:
+            assert b is None and e.max_sequences == EAGER_M
+    prune = [c for c in grid["configs"] if c["name"].endswith("_prune")]
+    assert prune[0]["branch"]["prune_s"] == grid["prune_s"]
+    json.dumps(grid, allow_nan=False)
+
+
+def test_task_split_covers_every_pair():
+    pairs = [task_split(t, 8, 2) for t in range(16)]
+    assert sorted(pairs) == [(c, s) for c in range(8) for s in range(2)]
+    with pytest.raises(ValueError):
+        task_split(16, 8, 2)
+
+
+def test_memory_guard():
+    bob = {"name": "b", "branch": BranchParams().__dict__, "eager": None}
+    eager = {"name": "e", "branch": None, "eager": {"theta": 1.0, "max_sequences": EAGER_M}}
+    for entry in (bob, eager):
+        check_memory(entry, 300, 16_384, 60, CACHED_TOKEN_CAP)
+    big = {"name": "e8", "branch": None, "eager": {"theta": 1.0, "max_sequences": 8}}
+    with pytest.raises(SystemExit):
+        check_memory(big, 300, 16_384, 60, CACHED_TOKEN_CAP)
+
+
+def test_split_arrays_and_sanitize():
+    branch = {
+        "branch_id": 0,
+        "gen_ids": [1, 2, 3],
+        "entropy": np.array([0.1, 0.2, 0.3], dtype=np.float32),
+        "conf": np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        "group_conf": math.nan,
+        "checkpoints": [{"drift": math.nan, "probe": None}],
+        "answer": "\\boxed{2}",
+    }
+    res = {
+        "problem_id": "p",
+        "seed": 0,
+        "sample_idx": 0,
+        "gen_ids": [1, 2, 3],
+        "entropy": branch["entropy"],
+        "conf": branch["conf"],
+        "text": "abc",
+        "checkpoints": branch["checkpoints"],
+        "total_generated": np.int64(3),
+        "branches": [branch],
+    }
+    light, arrays = split_arrays(res)
+    assert set(arrays) == {"b0_gen_ids", "b0_entropy", "b0_conf"}
+    assert arrays["b0_gen_ids"].dtype == np.int32
+    assert "gen_ids" in res["branches"][0]  # the engine's result is not changed
+    for k in ("gen_ids", "entropy", "conf", "text", "checkpoints"):
+        assert k not in light
+    clean = sanitize(light)
+    json.dumps(clean, allow_nan=False)
+    assert clean["branches"][0]["group_conf"] is None
+    assert clean["total_generated"] == 3
+
+
+def test_summarize_config():
+    rows = [
+        {
+            "level": 4 + i % 2,
+            "correct": i % 3 != 0,
+            "any_branch_correct": True,
+            "total_generated": 1000 * (i + 1),
+            "probe_prompt_tokens": 10,
+            "g_reason": 900,
+            "g_probe": 50,
+            "g_final": 50,
+            "n_branches": 1 + i % 3,
+            "n_pruned": 0,
+            "vote_margin": 1.0,
+            "stop_reason": "vote",
+        }
+        for i in range(6)
+    ]
+    s = summarize_config(rows, n_expected=6, cap=32_768)
+    assert s["complete"] and s["accuracy"] == pytest.approx(4 / 6)
+    assert s["branched_rate"] == pytest.approx(4 / 6)
+    assert s["mean_total_processed"] == pytest.approx(3510)
+    assert set(s["accuracy_by_level"]) == {"4", "5"}
+
+
+def test_registry_entry():
+    cfg = load_registry_entry("row6a-branch-sweep")
+    assert cfg.dataset.name == "pilot" and cfg.dataset.levels == (4, 5)
+    assert cfg.dataset.limit == 40 and cfg.sampling.n_samples == 1
