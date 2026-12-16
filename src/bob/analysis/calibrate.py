@@ -11,14 +11,16 @@ accurate configuration.
 Methods (all through `bob.replay`, so the same controller code as the online loop):
 
 * `ours`: the brake rule of B.4 on detector checkpoints, deer probe, mean-centered drift at
-  `--layer` (the Objective 2 pilot choice, layer 18). Grid K {2, 3} x lambda_c {0.95, 0.99}
-  x g {64, 128} x drift arm {off, drift > p75, drift EMA > p75}, m = 2, where p75 is the
-  pilot 75th percentile of the matching statistic. One extra diagnostic configuration uses
-  the arm as the spec first wrote it (drift < p25). It is reported but never chosen.
+  `--layer` (the Objective 2 pilot choice, layer 18). Grid (pass 2, Dec 16: pass 1 found
+  its best point at the strictest corner, K 3, lambda_c 0.99): K {3, 4, 5} x lambda_c
+  {0.99, 0.995, 0.998} x g {128, 256} with no drift arm (18), plus the drift-EMA > p75 arm
+  (m = 2) at g 128 for K {3, 4, 5} x lambda_c {0.995, 0.998} (6). p75 is the pilot 75th
+  percentile of the drift EMA. One extra diagnostic configuration uses the arm as the spec
+  first wrote it (drift < p25). It is reported but never chosen.
 * `deer`: a deer probe at every "Wait" / "But wait" transition, stop when the probe also
-  closes `</think>` and its confidence >= lambda (12 values). Charged full probe tokens.
+  closes `</think>` and its confidence >= lambda (12 values, 0.99 to 0.9999). Charged full probe tokens.
 * `dynasor`: a probe every 128 tokens (the logged grid), stop after `patience` identical
-  valid answers in a row (2-6). Deer wording, because the test runs log only that one. The
+  valid answers in a row (6-16). Deer wording, because the test runs log only that one. The
   dynasor wording is replayed on the pilot as a sensitivity check (not a candidate).
 * `eat`: EAT at every logged position, alpha {0.1, 0.2, 0.3} x 8 delta values.
 
@@ -58,8 +60,25 @@ from bob.replay.replay import is_detector, replay, replay_eat
 ACC_MARGIN = 0.01  # accuracy >= CoT accuracy - 1 point
 MAX_CONFIGS = 24
 DRIFT_M = 2
-DEER_LAMBDAS = (0.8, 0.85, 0.9, 0.925, 0.95, 0.96, 0.97, 0.98, 0.985, 0.99, 0.993, 0.995)
-DYNASOR_PATIENCE = (2, 3, 4, 5, 6)
+OURS_K = (3, 4, 5)
+OURS_LAMBDAS = (0.99, 0.995, 0.998)
+OURS_SPACING = (128, 256)
+OURS_EMA_LAMBDAS = (0.995, 0.998)  # drift-EMA arm, at g 128 only
+DEER_LAMBDAS = (
+    0.99,
+    0.993,
+    0.995,
+    0.996,
+    0.997,
+    0.998,
+    0.9985,
+    0.999,
+    0.9993,
+    0.9995,
+    0.9997,
+    0.9999,
+)
+DYNASOR_PATIENCE = (6, 7, 8, 9, 10, 12, 14, 16)
 EAT_ALPHAS = (0.1, 0.2, 0.3)
 EAT_DELTAS = tuple(float(x) for x in np.logspace(-5, -1, 8))
 DEER_WORDS = ("Wait", "But wait")
@@ -191,26 +210,24 @@ def build_configs(traces: Sequence[Trace]) -> tuple[list[Config], dict[str, floa
         "drift_ema_alpha": alpha,
     }
     configs: list[Config] = []
-    arms = {
-        "off": {"use_drift": False},
-        "drift>p75": {"drift_above": True, "drift_delta": thr["drift_p75"]},
-        "ema>p75": {"drift_above": True, "drift_ema": True, "drift_delta": thr["drift_ema_p75"]},
-    }
-    for k in (2, 3):
-        for lam in (0.95, 0.99):
-            for g in (64, 128):
-                for arm, kw in arms.items():
-                    p = BrakeParams(
-                        stability_k=k, lambda_c=lam, probe_spacing=g, drift_m=DRIFT_M, **kw
-                    )
-                    configs.append(Config("ours", f"K{k}_l{lam}_g{g}_{arm}", p))
+    ema_arm = {"drift_above": True, "drift_ema": True, "drift_delta": thr["drift_ema_p75"]}
+    for k in OURS_K:
+        for lam in OURS_LAMBDAS:
+            for g in OURS_SPACING:
+                p = BrakeParams(stability_k=k, lambda_c=lam, probe_spacing=g, use_drift=False)
+                configs.append(Config("ours", f"K{k}_l{lam}_g{g}_off", p))
+        for lam in OURS_EMA_LAMBDAS:
+            p = BrakeParams(
+                stability_k=k, lambda_c=lam, probe_spacing=128, drift_m=DRIFT_M, **ema_arm
+            )
+            configs.append(Config("ours", f"K{k}_l{lam}_g128_ema>p75", p))
     configs.append(
         Config(
             "ours",
-            "K2_l0.95_g128_drift<p25",
+            "K3_l0.995_g128_drift<p25",
             BrakeParams(
-                stability_k=2,
-                lambda_c=0.95,
+                stability_k=3,
+                lambda_c=0.995,
                 probe_spacing=128,
                 drift_m=DRIFT_M,
                 drift_delta=thr["drift_p25"],
