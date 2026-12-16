@@ -183,7 +183,7 @@ def make_trace(i: int, settle: int, right: bool) -> cal.Trace:
             rec(
                 pos,
                 ans,
-                conf=0.99 if pos >= settle else 0.3,
+                conf=0.999 if pos >= settle else 0.3,
                 drift=0.01 * (pos % 7),
                 eat=0.5 if pos < settle else 0.1,
             )

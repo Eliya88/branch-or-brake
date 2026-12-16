@@ -10,15 +10,18 @@ accurate configuration.
 
 Methods (all through `bob.replay`, so the same controller code as the online loop):
 
-* `ours`: the brake rule of B.4 on detector checkpoints, deer probe, mean-centered drift at
-  `--layer` (the Objective 2 pilot choice, layer 18). Grid (pass 2, Dec 16: pass 1 found
-  its best point at the strictest corner, K 3, lambda_c 0.99): K {3, 4, 5} x lambda_c
-  {0.99, 0.995, 0.998} x g {128, 256} with no drift arm (18), plus the drift-EMA > p75 arm
-  (m = 2) at g 128 for K {3, 4, 5} x lambda_c {0.995, 0.998} (6). p75 is the pilot 75th
-  percentile of the drift EMA. One extra diagnostic configuration uses the arm as the spec
-  first wrote it (drift < p25). It is reported but never chosen.
+* `ours`: the B.4 brake rule, deer probe. Passes 1 and 2 (Dec 16) found that every drift
+  arm lowers accuracy, so pass 3 has no drift arm and tests three probe schedules (24):
+  - `det`: detector checkpoints, K {2, 3} x lambda_c {0.995, 0.998} x g {64, 128} (8).
+  - `det+tc`: the same, and the probe must also close `</think>` (DEER's gate, charged the
+    full probe tokens), K {1, 2} x lambda_c {0.995, 0.998} x g {64, 128} (8).
+  - `wait`: probes only at "Wait" transitions, K 2, lambda_c {0.99, 0.995, 0.998, 0.999},
+    with and without the `</think>` gate (8).
+  One diagnostic configuration keeps the drift arm as the spec first wrote it (drift < p25
+  of the pilot's mean-centered drift at `--layer`, m = 2). It is reported but never chosen.
 * `deer`: a deer probe at every "Wait" / "But wait" transition, stop when the probe also
-  closes `</think>` and its confidence >= lambda (12 values, 0.99 to 0.9999). Charged full probe tokens.
+  closes `</think>` and its confidence >= lambda (12 values, 0.99 to 0.9999). Charged the
+  full probe tokens.
 * `dynasor`: a probe every 128 tokens (the logged grid), stop after `patience` identical
   valid answers in a row (6-16). Deer wording, because the test runs log only that one. The
   dynasor wording is replayed on the pilot as a sensitivity check (not a candidate).
@@ -60,10 +63,12 @@ from bob.replay.replay import is_detector, replay, replay_eat
 ACC_MARGIN = 0.01  # accuracy >= CoT accuracy - 1 point
 MAX_CONFIGS = 24
 DRIFT_M = 2
-OURS_K = (3, 4, 5)
-OURS_LAMBDAS = (0.99, 0.995, 0.998)
-OURS_SPACING = (128, 256)
-OURS_EMA_LAMBDAS = (0.995, 0.998)  # drift-EMA arm, at g 128 only
+OURS_LAMBDAS = (0.995, 0.998)
+OURS_SPACING = (64, 128)
+OURS_DET_K = (2, 3)
+OURS_TC_K = (1, 2)
+OURS_WAIT_K = 2
+OURS_WAIT_LAMBDAS = (0.99, 0.995, 0.998, 0.999)
 DEER_LAMBDAS = (
     0.99,
     0.993,
@@ -210,17 +215,30 @@ def build_configs(traces: Sequence[Trace]) -> tuple[list[Config], dict[str, floa
         "drift_ema_alpha": alpha,
     }
     configs: list[Config] = []
-    ema_arm = {"drift_above": True, "drift_ema": True, "drift_delta": thr["drift_ema_p75"]}
-    for k in OURS_K:
-        for lam in OURS_LAMBDAS:
-            for g in OURS_SPACING:
-                p = BrakeParams(stability_k=k, lambda_c=lam, probe_spacing=g, use_drift=False)
-                configs.append(Config("ours", f"K{k}_l{lam}_g{g}_off", p))
-        for lam in OURS_EMA_LAMBDAS:
+    for tc, ks in ((False, OURS_DET_K), (True, OURS_TC_K)):
+        for k in ks:
+            for lam in OURS_LAMBDAS:
+                for g in OURS_SPACING:
+                    p = BrakeParams(
+                        stability_k=k,
+                        lambda_c=lam,
+                        probe_spacing=g,
+                        use_drift=False,
+                        reads_think_close=tc,
+                    )
+                    tag = "det+tc" if tc else "det"
+                    configs.append(Config("ours", f"{tag}_K{k}_l{lam}_g{g}", p))
+    for tc in (False, True):
+        for lam in OURS_WAIT_LAMBDAS:
             p = BrakeParams(
-                stability_k=k, lambda_c=lam, probe_spacing=128, drift_m=DRIFT_M, **ema_arm
+                stability_k=OURS_WAIT_K,
+                lambda_c=lam,
+                probe_spacing=0,
+                use_drift=False,
+                reads_think_close=tc,
             )
-            configs.append(Config("ours", f"K{k}_l{lam}_g128_ema>p75", p))
+            tag = "wait+tc" if tc else "wait"
+            configs.append(Config("ours", f"{tag}_K{OURS_WAIT_K}_l{lam}", p, select="wait"))
     configs.append(
         Config(
             "ours",
