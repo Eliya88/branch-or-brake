@@ -49,6 +49,9 @@ def _probe(d: dict[str, Any] | None) -> ProbeResult | None:
     return None if d is None else ProbeResult(**d)
 
 
+EAT_INSERTED_TOKENS = 1  # `</think>` is a single token for R1-Distill (C.7)
+
+
 def is_detector(rec: dict[str, Any]) -> bool:
     return rec.get("is_detector", True)
 
@@ -123,11 +126,13 @@ def replay_eat(
 ) -> dict[str, Any]:
     """Replay the EAT baseline over one trace's logged positions (all of them by default).
 
-    EAT appends `</think>` and reads the entropy of the next token. That costs no generated
-    tokens. On a stop the answer comes from the logged `template_id` probe at that
-    position, and its answer tokens are charged to G_final. This approximates EAT, which
-    writes its own conclusion after `</think>`, and treats it the same way as a probe stop.
-    With no stop the trace ends as plain CoT does.
+    EAT appends `</think>` (one token) and reads the entropy of the next token. That costs
+    no generated tokens, but each evaluation inserts one processed token
+    (`eat_prompt_tokens`, B.6 rule 4). On a stop the answer comes from the logged
+    `template_id` probe at that position: its answer tokens are charged to G_final and its
+    template tokens to `probe_prompt_tokens`. This approximates EAT, which writes its own
+    conclusion after `</think>`, and treats it the same way as a probe stop. With no stop
+    the trace ends as plain CoT does.
     """
     tracker = EatTracker(params)
     n_evals = 0
@@ -148,13 +153,25 @@ def replay_eat(
                 g_probe=0,
                 g_final=probe_cost(pr, None),
                 n_probes=0,
-                probe_prompt=0,
+                probe_prompt=pr.prompt_tokens,
                 answer_position=rec["position"],
                 answer_template=template_id,
                 stop_position=rec["position"],
                 n_evals=n_evals,
+                eat_prompt_tokens=n_evals * EAT_INSERTED_TOKENS,
             )
-    return _end_of_trace(meta, 0, 0, 0, None, None, None, [], n_evals=n_evals)
+    return _end_of_trace(
+        meta,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        [],
+        n_evals=n_evals,
+        eat_prompt_tokens=n_evals * EAT_INSERTED_TOKENS,
+    )
 
 
 def _end_of_trace(

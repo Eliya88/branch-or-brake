@@ -165,8 +165,10 @@ def test_replay_eat():
     r = replay_eat(meta(), cps, EatParams(alpha=0.5, delta=1e-6))
     assert r["stop_reason"] == "eat" and r["answer_position"] == 64 * 8
     assert r["g_reason"] == 64 * 8 + 1 and r["g_probe"] == 0 and r["g_final"] == 3
+    assert r["eat_prompt_tokens"] == 8 and r["probe_prompt_tokens"] == 8
     r = replay_eat(meta(), cps[:5], EatParams(alpha=0.5, delta=1e-6))
     assert r["stop_reason"] == "eos" and r["n_evals"] == 5
+    assert r["eat_prompt_tokens"] == 5 and r["probe_prompt_tokens"] == 0
 
 
 # ---------------------------------------------------------------- calibration
@@ -247,3 +249,30 @@ def test_choose_infeasible_reports_most_accurate():
     ]
     assert cal.choose(res, floor=0.95)["x"] == {"config": "b", "feasible": False, "n_feasible": 0}
     assert cal.choose(res, floor=0.75)["x"]["config"] == "a"
+
+
+def test_false_brake_rate_follows_spec():
+    """Braked wrong while CoT was right, over all traces. Wrong early stops on traces CoT
+    also got wrong are not false brakes."""
+
+    def row(stop, ok):
+        return {
+            "stop_reason": stop,
+            "correct": ok,
+            "total_generated": 100,
+            "g_reason": 90,
+            "g_probe": 10,
+            "g_final": 0,
+            "n_probes": 1,
+            "probe_prompt_tokens": 5,
+            "eat_prompt_tokens": 0,
+            "total_processed": 105,
+        }
+
+    cot = [row("eos", True), row("eos", True), row("eos", False), row("eos", False)]
+    pol = [row("brake", False), row("eos", True), row("brake", False), row("eos", False)]
+    s = cal.summarize(pol, cot, cap=1000)
+    assert s["false_brakes"] == 1 and s["false_brake_rate"] == 0.25
+    assert s["wrong_among_early_stops"] == 1.0
+    assert s["harm_vs_cot"] == 1
+    assert s["mean_total_processed"] == 105

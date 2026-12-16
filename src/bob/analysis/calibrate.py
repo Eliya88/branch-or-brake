@@ -331,6 +331,10 @@ def run_config(
                 "g_final": res["g_final"],
                 "total_generated": res["total_generated"],
                 "probe_prompt_tokens": res["probe_prompt_tokens"],
+                "eat_prompt_tokens": res.get("eat_prompt_tokens", 0),
+                "total_processed": res["total_generated"]
+                + res["probe_prompt_tokens"]
+                + res.get("eat_prompt_tokens", 0),
                 "n_probes": res["n_probes"],
                 "stop_position": res.get("stop_position"),
             }
@@ -341,8 +345,10 @@ def run_config(
 def summarize(rows: Sequence[dict[str, Any]], cot: Sequence[dict[str, Any]], cap: int) -> dict:
     df = pd.DataFrame(rows)
     base = pd.DataFrame(cot)
-    early = df.stop_reason.isin(["brake", "eat"])
-    harm = base.correct.to_numpy() & ~df.correct.to_numpy()
+    early = df.stop_reason.isin(["brake", "eat"]).to_numpy()
+    wrong = ~df.correct.to_numpy(bool)
+    harm = base.correct.to_numpy(bool) & wrong
+    false_brake = early & harm  # spec E: braked wrong while CoT's final answer was right
     return {
         "n": len(df),
         "accuracy": float(df.correct.mean()),
@@ -354,9 +360,13 @@ def summarize(rows: Sequence[dict[str, Any]], cot: Sequence[dict[str, Any]], cap
         "probe_overhead": float(df.g_probe.sum() / df.total_generated.sum()),
         "mean_probes": float(df.n_probes.mean()),
         "mean_probe_prompt_tokens": float(df.probe_prompt_tokens.mean()),
+        "mean_eat_prompt_tokens": float(df.eat_prompt_tokens.mean()),
+        "mean_total_processed": float(df.total_processed.mean()),
         "early_stop_rate": float(early.mean()),
-        "false_brake_rate": float((~df.correct[early]).mean()) if early.any() else None,
-        "harm_vs_cot": int(harm.sum()),
+        "false_brake_rate": float(false_brake.mean()),  # over all traces (spec E)
+        "false_brakes": int(false_brake.sum()),
+        "wrong_among_early_stops": float(wrong[early].mean()) if early.any() else None,
+        "harm_vs_cot": int(harm.sum()),  # any stop reason
         "stop_reasons": {k: int(v) for k, v in df.stop_reason.value_counts().items()},
         "max_total_generated": int(df.total_generated.max()),
         "within_problem_cap": bool(df.total_generated.max() <= cap),
@@ -396,14 +406,14 @@ def calibrate(
     cap = 2 * max_new_tokens
     configs, thr = build_configs(traces)
     cot = run_config(traces, None, max_new_tokens)
-    if workers > 1:
-        _TRACES = traces
+    if workers > 1 and "fork" in mp.get_all_start_methods():
+        _TRACES = traces  # inherited by the forked workers
         ctx = mp.get_context("fork")
         with ProcessPoolExecutor(workers, mp_context=ctx) as ex:
             per_cfg = list(ex.map(_run_one, [(c, max_new_tokens) for c in configs]))
         _TRACES = []
     else:
-        per_cfg = [run_config(traces, c, max_new_tokens) for c in configs]
+        per_cfg = [run_config(traces, c, max_new_tokens) for c in configs]  # no fork: serial
     cot_summary = summarize(cot, cot, cap)
     floor = cot_summary["accuracy"] - ACC_MARGIN
     results, frames = [], [pd.DataFrame(cot).assign(method="cot", config="cot")]
