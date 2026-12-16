@@ -166,6 +166,9 @@ class _Row:
     charged: int = 0
     result: dict[str, Any] | None = None
     recomputed_tokens: int = 0
+    # Length of `ids` at the last EAGer fork test. A problem evicted between an EAGer fork and
+    # the decode step comes back with the same logits, and must not fork on that token again.
+    eager_checked: int = -1
 
     @property
     def req(self) -> OnlineRequest:
@@ -329,6 +332,9 @@ class OnlineEngine:
             forked = False
             for i in range(len(rows)):  # children are appended, not revisited this step
                 r = rows[i]
+                if r.eager_checked == len(r.ids):
+                    continue
+                r.eager_checked = len(r.ids)
                 if eager_should_fork(ent[i], len(r.prob.branches), self._eager):
                     self._fork(batch, rows, r, 1, "eager", None)
                     ent.append(ent[i])
@@ -510,6 +516,7 @@ class OnlineEngine:
                 last_cp=parent.last_cp,
                 prev_mean=parent.prev_mean,
                 logits=parent.logits,
+                eager_checked=parent.eager_checked,
             )
             if child.tracker is not None:
                 # Own brake evidence: no inherited stability or answer (spacing is kept).

@@ -334,4 +334,9 @@ def test_revote_and_same_weights():
     assert revote(r, "group_conf") is False
     assert revote(r, "own_group_conf") is True
     assert same_weights({"branches": [_branch(0, "1", True, 1.0, 1.0)]}) is None
+    # Same normalized answer, graded differently: the lowest-id ballot is the reported one.
+    split = {"branches": [_branch(0, "1", False, 1.0, 1.0), _branch(1, "1", True, 1.0, 1.0)]}
+    assert revote(split, "group_conf") is False
+    split["branches"][0]["group_conf"] = 0.0  # weight 0 is not counted
+    assert revote(split, "group_conf") is True
     assert revote({"branches": [_branch(0, None, False, 1.0, 1.0)]}, "group_conf") is False

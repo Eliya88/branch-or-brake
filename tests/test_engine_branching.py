@@ -276,6 +276,33 @@ def test_eviction_of_a_branching_problem(rt, tokenizer):
         assert a["answer"] == b["answer"]
 
 
+def test_eager_eviction_does_not_refork_the_same_token(rt, tokenizer):
+    # Every token is eligible (theta -1), so forks happen in the first steps. A problem
+    # evicted right after its EAGer fork comes back with the same logits and must not fork
+    # again on that token: the trees match a run that never evicts.
+    reqs = requests(tokenizer, n=2)
+    eager = EagerParams(theta=-1.0, max_sequences=4)
+    roomy = engine(rt, tokenizer, temperature=0.0, max_new_tokens=40)
+    ref = roomy.run(reqs, policy=None, eager=eager)
+    reserve = roomy.prober.reserve_for(["deer"])
+    width = max(len(r.prompt_ids) for r in reqs)
+    tight = engine(
+        rt,
+        tokenizer,
+        temperature=0.0,
+        max_new_tokens=40,
+        cached_token_cap=3 * (width + 10 + GROWTH_SLACK) + reserve,
+    )
+    out = tight.run(reqs, policy=None, eager=eager)
+    assert sum(r["recomputed_tokens"] for r in out) > 0
+    for a, b in zip(ref, out, strict=True):
+        check_tree(b)
+        assert [(x["parent_id"], x["fork_len"]) for x in a["branches"]] == [
+            (x["parent_id"], x["fork_len"]) for x in b["branches"]
+        ]
+        assert [x["gen_ids"] for x in a["branches"]] == [x["gen_ids"] for x in b["branches"]]
+
+
 def test_probe_micro_batches_and_on_result(rt, tokenizer):
     reqs = requests(tokenizer, n=3)
     whole = engine(rt, tokenizer, temperature=0.0)

@@ -58,7 +58,10 @@ def revote(r: dict[str, Any], weight_key: str) -> bool:
     v = vote(ballots)
     if v.normalized is None:
         return False
-    return any(b["correct"] for b in bs if b["normalized"] == v.normalized)
+    # The reported answer is the lowest-id counted ballot with the winning normalized answer.
+    ids = {x.branch_id for x in ballots if x.normalized == v.normalized and x.weight > 0}
+    winner = min((b for b in bs if b["branch_id"] in ids), key=lambda b: b["branch_id"])
+    return bool(winner["correct"])
 
 
 def same_weights(r: dict[str, Any], weight_key: str = "group_conf") -> bool | None:
