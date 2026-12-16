@@ -168,6 +168,7 @@ def _points(n=400, seed=0):
             "h": rng.uniform(0, 2),
             "stability": rng.randint(0, 3),
             "conf": rng.choice([None, rng.random(), 0.95]),
+            "probe_idx": 1 + i % 5,
         }
         for i in range(n)
     ]
@@ -182,7 +183,10 @@ def test_build_grid_shape_and_rate_matching():
     assert tau["q50"] < tau["q75"] < tau["q90"]
     rate = grid["fire_rate_per_trace"]
     assert rate["q50"] > rate["q75"] > rate["q90"] > 0
-    assert rate["q75"] == fire_rate(pts, 20, tau["q75"], 0.9)
+    assert grid["root_cooldown"] is True
+    # Rates count only probes the root cooldown allows (from the cooldown-th probe on).
+    assert rate["q75"] == fire_rate(pts, 20, tau["q75"], 0.9, 2)
+    assert rate["q75"] < fire_rate(pts, 20, tau["q75"], 0.9)
     for name, theta in grid["eager_theta"].items():
         assert (pooled >= theta).sum() == round(rate[name] * 20)
     assert grid["prune_s"] == pytest.approx(6.0)
@@ -199,7 +203,7 @@ def test_build_grid_shape_and_rate_matching():
     for c in grid["configs"]:
         b, e = load_config(c)
         if c["method"] == "bob":
-            assert e is None and b.lambda_low <= BRAKE_PICK.lambda_c
+            assert e is None and b.lambda_low <= BRAKE_PICK.lambda_c and b.root_cooldown
         else:
             assert b is None and e.max_sequences == EAGER_M
     prune = [c for c in grid["configs"] if c["name"].endswith("_prune")]

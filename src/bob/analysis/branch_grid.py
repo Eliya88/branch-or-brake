@@ -28,6 +28,9 @@ confidence in [0.9, 0.99), so if it raises the q75 firing rate by less than 15% 
 replaced by tau_H at q90 (rule fixed before seeing the numbers). EAGer-style with M = 4:
 theta matched to tau_H at q50, q75 and q90, plus the EAGer paper's initial theta of 2.0.
 
+Every BoB configuration uses a root cooldown (see ROOT_COOLDOWN), so firing rates count
+probes from the cooldown-th on.
+
 Diagnostics (not used for the grid): the same firing statistics on the level 1-3 pilot
 traces, which row 6a does not run but MATH-500 does. The first probed checkpoint always has
 k <= 1 < K, so the uncertainty arm holds there and an easy problem forks whenever its early
@@ -82,6 +85,12 @@ LEVELS = (4, 5)
 TAU_QUANTILES = (0.5, 0.75, 0.9)
 LAMBDA_LOW = 0.9
 LAMBDA_LOW_ALT = 0.99
+# Root cooldown (decided Dec 16 from the diagnostics of a33a299): on L1-3, 13% of traces
+# fire at the first probe at q75 and 61% at q50, while the cooldown removes few L4-5 firings
+# (q75: 56% -> 50% of traces fire). tau_H is still taken over every uncertain probed
+# checkpoint (the numbers the decision was made on). Firing rates for the lambda_low check
+# and the EAGer rate matching count only probes the cooldown allows.
+ROOT_COOLDOWN = True
 LAMBDA_REDUNDANT = 0.15  # lambda_low 0.99 must raise the firing rate by this much to stay
 PRUNE_PERCENTILE = 10
 EAGER_PAPER_THETA = 2.0
@@ -213,25 +222,40 @@ def build_grid(
         ]
     )
     tau = {f"q{round(q * 100)}": float(np.quantile(hs, q)) for q in TAU_QUANTILES}
-    rate = {name: fire_rate(points, n_traces, t, LAMBDA_LOW) for name, t in tau.items()}
+    first = BranchParams().cooldown if ROOT_COOLDOWN else 1  # first probe that may fork
+    rate = {name: fire_rate(points, n_traces, t, LAMBDA_LOW, first) for name, t in tau.items()}
     theta = {name: theta_for_rate(token_entropy, n_traces, r) for name, r in rate.items()}
     prune_s = float(np.nanpercentile(np.asarray(lowest_gc, dtype=np.float64), PRUNE_PERCENTILE))
     paper_rate = float((token_entropy >= EAGER_PAPER_THETA).sum() / n_traces)
 
-    rate_alt = fire_rate(points, n_traces, tau["q75"], LAMBDA_LOW_ALT)
+    rate_alt = fire_rate(points, n_traces, tau["q75"], LAMBDA_LOW_ALT, first)
     replace_alt = rate_alt < rate["q75"] * (1 + LAMBDA_REDUNDANT)
     if replace_alt:
-        third = ("bob_tq90_l0.9", BranchParams(tau_h=tau["q90"], lambda_low=LAMBDA_LOW))
+        third = (
+            "bob_tq90_l0.9",
+            BranchParams(tau_h=tau["q90"], lambda_low=LAMBDA_LOW, root_cooldown=ROOT_COOLDOWN),
+        )
     else:
-        third = ("bob_tq75_l0.99", BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW_ALT))
-    centre = BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW)
+        third = (
+            "bob_tq75_l0.99",
+            BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW_ALT, root_cooldown=ROOT_COOLDOWN),
+        )
+    centre = BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW, root_cooldown=ROOT_COOLDOWN)
     bob = [
         ("bob_tq75_l0.9", centre),
-        ("bob_tq50_l0.9", BranchParams(tau_h=tau["q50"], lambda_low=LAMBDA_LOW)),
+        (
+            "bob_tq50_l0.9",
+            BranchParams(tau_h=tau["q50"], lambda_low=LAMBDA_LOW, root_cooldown=ROOT_COOLDOWN),
+        ),
         third,
         (
             "bob_tq75_l0.9_prune",
-            BranchParams(tau_h=tau["q75"], lambda_low=LAMBDA_LOW, prune_s=prune_s),
+            BranchParams(
+                tau_h=tau["q75"],
+                lambda_low=LAMBDA_LOW,
+                prune_s=prune_s,
+                root_cooldown=ROOT_COOLDOWN,
+            ),
         ),
     ]
     eager = [
@@ -258,6 +282,7 @@ def build_grid(
         "n_uncertain_checkpoints": int(hs.size),
         "tau_h": tau,
         "fire_rate_per_trace": rate,
+        "root_cooldown": ROOT_COOLDOWN,
         "lambda_low_check": {
             "fire_rate_q75_l0.9": rate["q75"],
             "fire_rate_q75_l0.99": rate_alt,

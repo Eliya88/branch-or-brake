@@ -24,7 +24,10 @@ Branch rule (B.4), checked only when the brake does not fire, at a freshly probe
     AND remaining budget >= R_min  AND  cooldown elapsed
 The remaining budget is the smaller of what the problem cap and the branch's own cap leave.
 The cooldown counts probed checkpoints on the branch since it last forked or was created.
-A root branch that never forked has no cooldown. `BRANCH(n)` asks for
+A root branch that never forked has no cooldown, unless `root_cooldown` is set: then the
+root counts from the start of the trace, as if created there, so it cannot fork at its first
+probe (always uncertain, since k <= 1 < K there). Added after the row 6a diagnostics: on
+pilot L1-3 traces most early firings came from the first probe. `BRANCH(n)` asks for
 n = min(n_new, B_max - active, max_total_branches - total) new children.
 """
 
@@ -78,6 +81,7 @@ class BranchParams:
     n_new: int = 2  # children per fork, the parent keeps decoding
     max_total_branches: int = 6  # every branch ever created, root included
     cooldown: int = 2  # probed checkpoints on a branch between its forks
+    root_cooldown: bool = False  # the root also waits `cooldown` probes from the start
     r_min: int = 2048  # min remaining budget (tokens) to fork
     prune_s: float | None = None  # prune when the current group confidence < s (None: off)
     prune_window: int = 512  # sliding window of the group confidence (tokens)

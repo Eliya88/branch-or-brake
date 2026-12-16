@@ -242,6 +242,21 @@ def test_own_group_conf_vote(rt, tokenizer):
     assert weights
 
 
+def test_root_cooldown_blocks_the_first_probes(rt, tokenizer):
+    params = BranchParams(**{**ALWAYS.__dict__, "cooldown": 2, "root_cooldown": True})
+    (res,) = engine(rt, tokenizer).run(requests(tokenizer), policy=BRAKE, branch=params)
+    check_tree(res)
+    root = res["branches"][0]
+    probed = [c for c in root["checkpoints"] if c["probe"] is not None]
+    assert len(probed) >= 2
+    assert probed[0]["decision"] != "branch"  # waits for the 2nd probe
+    assert probed[1]["decision"] == "branch"
+    free = BranchParams(**{**ALWAYS.__dict__, "cooldown": 2})
+    (ref,) = engine(rt, tokenizer).run(requests(tokenizer), policy=BRAKE, branch=free)
+    first = next(c for c in ref["branches"][0]["checkpoints"] if c["probe"] is not None)
+    assert first["decision"] == "branch"  # no root cooldown: forks at the first probe
+
+
 def test_eager_forks_up_to_m_and_votes_unweighted(rt, tokenizer):
     eager = EagerParams(theta=-1.0, max_sequences=4)
     (res,) = engine(rt, tokenizer, max_new_tokens=60).run(

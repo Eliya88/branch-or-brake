@@ -301,6 +301,9 @@ class OnlineEngine:
                     gc=GroupConfidence(window),
                 )
             )
+            root = prob.branches[-1]
+            if root.tracker is not None and branch is not None and branch.root_cooldown:
+                root.tracker.mark_fork()
             problems.append(prob)
         waiting = list(problems)
         running: list[_Problem] = []
