@@ -8,7 +8,12 @@
 #   slurm/submit.sh -- python -c "import torch; print(torch.cuda.get_device_name())"
 #   slurm/submit.sh --array=0-3 --time=02:00:00 -- python -m some.module --run-id p0-smoke-hf
 #
+#   slurm/submit.sh --cpu --job-name=bob-calib -- python -m bob.analysis.calibrate
+#
 # Options before `--` go to sbatch and override site.env (e.g. --time, --array, --job-name).
+# `--cpu` (first option) submits a CPU-only job: no GPU, partition BOB_CPU_PARTITION
+# (default cpu), BOB_CPU_CPUS cores (default 8), BOB_CPU_MEM (default 32G) and
+# BOB_CPU_TIME (default 02:00:00). Use it for analysis, replay and CPU tests.
 # Everything after `--` runs inside `uv run --extra gpu` on the compute node.
 
 set -euo pipefail
@@ -21,6 +26,12 @@ if [[ ! -f "${site}" ]]; then
 fi
 # shellcheck source=/dev/null
 source "${site}"
+
+cpu=0
+if [[ "${1:-}" == "--cpu" ]]; then
+    cpu=1
+    shift
+fi
 
 sbatch_opts=()
 while [[ $# -gt 0 && "$1" != "--" ]]; do
@@ -40,13 +51,24 @@ fi
 log_dir="${BOB_STORAGE}/logs"
 mkdir -p "${log_dir}"
 
-site_opts=(
-    "--partition=${BOB_PARTITION}"
+if [[ ${cpu} -eq 1 ]]; then
+    site_opts=(
+        "--partition=${BOB_CPU_PARTITION:-cpu}"
+        "--cpus-per-task=${BOB_CPU_CPUS:-8}"
+        "--mem=${BOB_CPU_MEM:-32G}"
+        "--time=${BOB_CPU_TIME:-02:00:00}"
+    )
+else
+    site_opts=(
+        "--partition=${BOB_PARTITION}"
+        "--gres=${BOB_GRES}"
+        "--cpus-per-task=${BOB_CPUS}"
+        "--mem=${BOB_MEM}"
+        "--time=${BOB_TIME}"
+    )
+fi
+site_opts+=(
     "--account=${BOB_ACCOUNT}"
-    "--gres=${BOB_GRES}"
-    "--cpus-per-task=${BOB_CPUS}"
-    "--mem=${BOB_MEM}"
-    "--time=${BOB_TIME}"
     "--output=${log_dir}/%x-%A_%a.out"
     "--error=${log_dir}/%x-%A_%a.err"
     "--export=ALL,BOB_REPO_DIR=${BOB_REPO_DIR},BOB_STORAGE=${BOB_STORAGE},BOB_SETUP=${BOB_SETUP:-}"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Generic single-GPU job. Submit it through slurm/submit.sh, which adds the partition,
+# Generic single-GPU job (or CPU-only with `submit.sh --cpu`). Submit it through slurm/submit.sh, which adds the partition,
 # account, GPU, time and log paths from slurm/site.env. The command to run is passed as
 # arguments, e.g.  slurm/submit.sh -- python -m some.module --run-id p0-smoke-vllm
 #
