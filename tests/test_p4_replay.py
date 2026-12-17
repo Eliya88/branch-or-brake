@@ -30,10 +30,30 @@ def _calibration():
 
 
 def test_frozen_configs_use_the_override_for_ours():
-    configs, frozen = frozen_configs(_calibration())
+    configs, frozen, skipped = frozen_configs(_calibration())
     assert frozen == {"ours": BRAKE_CONFIG[1], "eat": "a0.3_d7.2e-03"}
     assert isinstance(configs[2].params, EatParams)
     assert configs[1].params.stability_k == 2
+    assert skipped == []
+
+
+def test_frozen_configs_skip_unannotated_wording():
+    cal = _calibration()
+    q = BrakeParams(stability_k=3, lambda_c=0.0, use_drift=False, template_id="dynasor")
+    cal["configs"].append(
+        {
+            "method": "dynasor",
+            "name": "p3_dynasor-wording",
+            "params": asdict(q),
+            "select": "grid",
+            "candidate": False,
+            "note": "",
+        }
+    )
+    configs, _, skipped = frozen_configs(cal)
+    assert skipped == ["dynasor/p3_dynasor-wording"]
+    assert len(configs) == 3
+    assert len(frozen_configs(cal, templates=("deer", "dynasor"))[0]) == 4
 
 
 def test_frozen_configs_missing_name_raises():

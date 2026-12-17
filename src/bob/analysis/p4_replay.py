@@ -55,18 +55,28 @@ from bob.orchestration.registry import load_registry_entry
 
 PILOT_RUN = "p2-pilot-gen"
 MAX_SUBSETS = 5_000
+# Test logs are annotated with the DEER wording only (annotate_run's default off the pilot),
+# so the pilot-only dynasor-wording sensitivity configs cannot be replayed on them.
+TEST_TEMPLATES = ("deer",)
 
 
-def frozen_configs(calibration: dict[str, Any]) -> tuple[list[Config], dict[str, str]]:
-    """Every pilot configuration with its pilot parameters, and the frozen name per method."""
-    configs = []
+def frozen_configs(
+    calibration: dict[str, Any], templates: Sequence[str] = TEST_TEMPLATES
+) -> tuple[list[Config], dict[str, str], list[str]]:
+    """Every pilot configuration with its pilot parameters, the frozen name per method, and the
+    configurations skipped because their probe wording is not annotated on the test logs."""
+    configs, skipped = [], []
     for r in calibration["configs"]:
         cls = EatParams if r["method"] == "eat" else BrakeParams
+        params = cls(**r["params"])
+        if getattr(params, "template_id", None) not in (None, *templates):
+            skipped.append(f"{r['method']}/{r['name']}")
+            continue
         configs.append(
             Config(
                 r["method"],
                 r["name"],
-                cls(**r["params"]),
+                params,
                 select=r["select"],
                 candidate=r["candidate"],
                 note=r["note"],
@@ -78,7 +88,7 @@ def frozen_configs(calibration: dict[str, Any]) -> tuple[list[Config], dict[str,
     missing = [(m, n) for m, n in frozen.items() if (m, n) not in names]
     if missing:
         raise ValueError(f"frozen configurations not in the calibration: {missing}")
-    return configs, frozen
+    return configs, frozen, skipped
 
 
 def per_problem(rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
@@ -159,7 +169,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     pilot = run_root(load_registry_entry(PILOT_RUN), args.tag) / "analysis"
     cal_path = pilot / "calibration.json"
     calibration = json.loads(cal_path.read_text(encoding="utf-8"))
-    configs, frozen = frozen_configs(calibration)
+    configs, frozen, skipped = frozen_configs(calibration)
     max_new = cfg.sampling.max_new_tokens
     cap = 2 * max_new
 
@@ -214,6 +224,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "sha256": hashlib.sha256(cal_path.read_bytes()).hexdigest(),
         },
         "frozen": frozen,
+        "skipped_not_annotated": skipped,
         "n_resamples": args.resamples,
         "cot": summarize(cot_rows, cot_rows, cap),
         "cot_all_samples": {
