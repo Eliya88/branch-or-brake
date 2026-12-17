@@ -3,7 +3,7 @@
 import pandas as pd
 import pytest
 
-from bob.analysis.h2_pooled import h2_tests, pool_runs
+from bob.analysis.h2_pooled import check_overlap, h2_tests, pool_cot, pool_runs
 
 
 def _frame(method, ids, correct, tokens, n):
@@ -46,4 +46,27 @@ def test_h2_tests_pooled_and_per_benchmark():
     assert out["pooled"]["bob-brake"]["d_accuracy"] == pytest.approx(1 / 3)
     assert out["math500"]["bob-brake"]["d_accuracy"] == pytest.approx(0.5)
     assert out["aime"]["bob-brake"]["d_accuracy"] == 0
-    assert "bob-eager" not in out["pooled"]
+    assert "bob-eager" not in out["pooled"] and "vs_cot" not in out["pooled"]
+
+
+def test_check_overlap():
+    a = ("math13", "math500", [1], {"p1", "p2"})
+    b = ("math45", "math500", [1], {"p3"})
+    check_overlap([a, b])  # same seed, disjoint problems: fine (L1-3 + L4-5)
+    check_overlap([a, ("aime", "aime", [1], {"p1"})])  # other benchmark
+    check_overlap([a, ("math13-s2", "math500", [2], {"p1", "p2"})])  # other seed
+    with pytest.raises(ValueError):
+        check_overlap([a, a])
+    with pytest.raises(ValueError):
+        check_overlap([a, ("x", "math500", [1, 2], {"p2"})])
+
+
+def test_pool_cot_once_and_vs_cot():
+    c1 = _frame("cot", ["a", "b"], [1.0, 0.0], [100, 100], [8, 8])
+    c2 = _frame("cot", ["a", "b"], [1.0, 0.0], [100, 100], [8, 8])  # second seed's run
+    cot = pool_cot([("math500", c1), ("math500", c2)])
+    assert list(cot.index) == ["math500/a", "math500/b"] and cot.n_samples.tolist() == [8, 8]
+    bob = pd.DataFrame({"correct": [1.0, 0.0], "total_generated": [50, 50]}, index=cot.index)
+    out = h2_tests({"bob": bob}, n_resamples=200, cot=cot)
+    r = out["math500"]["vs_cot"]["bob"]
+    assert r["d_tokens_rel"] == pytest.approx(-0.5) and r["h1_flags"]["tokens_cut_ge_25pct"]
