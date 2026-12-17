@@ -399,3 +399,23 @@ def test_freeze1_aime_rule_fits_memory():
             CACHED_TOKEN_CAP,
             slack=512,
         )
+
+
+def test_frozen_entries():
+    from bob.analysis.branch_grid import BRANCH_PICK_AIME, EAGER_PICK
+    from bob.orchestration.branch_sweep import frozen_entry, max_rows_per_problem
+
+    aime = load_registry_entry("p5-aime-s1")
+    assert aime.dataset.name == "aime" and aime.sampling.seeds == (1,)
+    assert aime.sampling.max_new_tokens == 32_768 and aime.sampling.n_samples == 1
+    b = frozen_entry("bob", "aime")
+    assert b["branch"] == asdict(BRANCH_PICK_AIME) and max_rows_per_problem(b) == 2
+    e = frozen_entry("eager", "aime")
+    assert max_rows_per_problem(e) == 2 and e["eager"]["max_sequences"] == 3
+    assert frozen_entry("eager", "math500")["eager"] == asdict(EAGER_PICK)
+    assert max_rows_per_problem(frozen_entry("bob", "math500")) == 3
+    assert max_rows_per_problem(frozen_entry("brake", "aime")) == 1
+    for m in ("bob", "eager", "brake"):
+        check_memory(frozen_entry(m, "aime"), 400, 32_768, 60, CACHED_TOKEN_CAP, slack=512)
+    with pytest.raises(ValueError):
+        frozen_entry("dynasor", "aime")

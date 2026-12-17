@@ -6,6 +6,15 @@
 Pass 1 is tasks 0-15 (8 configurations), pass 2 tasks 16-19 (2 configurations appended to
 the grid, see `bob.analysis.branch_grid`). `--list` prints the mapping.
 
+Test runs after FREEZE-1 (P5, P6) use the same driver with the frozen configurations:
+
+    slurm/submit.sh --array=0-5%5 --job-name=bob-p5 -- \\
+        python -m bob.orchestration.branch_sweep --run-id p5-aime-s1 --method bob
+
+`--method` is bob (Branch-or-Brake), eager (EAGer-style) or brake (brake-only ours, row 7b),
+and array task t is shard t. AIME runs take the AIME shape (`BRANCH_PICK_AIME`,
+`EAGER_PICK_AIME`), every other dataset the MATH-500 picks.
+
 Runs every configuration of the label-free grid (`bob.analysis.branch_grid`, read from the
 pilot's `analysis/branch_grid.json`) on the 40 pilot level 4-5 problems of the
 `row6a-branch-sweep` registry entry, one sample each. Every configuration uses the same
@@ -54,6 +63,27 @@ RESULTS = "results.jsonl"
 CACHED_TOKEN_CAP = 72_000
 PROBE_TOKEN_CAP = 12_000
 ARRAY_KEYS = ("gen_ids", "entropy", "conf")
+FROZEN_METHODS = ("bob", "eager", "brake")
+
+
+def frozen_entry(method: str, dataset: str) -> dict[str, Any]:
+    """The FREEZE-1 configuration of `method` for `dataset`, as a grid-style entry."""
+    from bob.analysis.branch_grid import (
+        BRANCH_PICK,
+        BRANCH_PICK_AIME,
+        EAGER_PICK,
+        EAGER_PICK_AIME,
+    )
+
+    aime = dataset == "aime"
+    entry: dict[str, Any] = {"name": method, "method": method, "branch": None, "eager": None}
+    if method == "bob":
+        entry["branch"] = asdict(BRANCH_PICK_AIME if aime else BRANCH_PICK)
+    elif method == "eager":
+        entry["eager"] = asdict(EAGER_PICK_AIME if aime else EAGER_PICK)
+    elif method != "brake":
+        raise ValueError(f"method must be one of {FROZEN_METHODS}")
+    return entry
 
 
 def task_split(task: int, n_configs: int, shards: int) -> tuple[int, int]:
@@ -132,6 +162,10 @@ def done_keys(path: Path) -> set[tuple]:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--tag", default=DEFAULT_TAG)
+    ap.add_argument("--run-id", default=RUN_ID, help="registry entry (default: row 6a)")
+    ap.add_argument(
+        "--method", choices=FROZEN_METHODS, help="run the FREEZE-1 configuration (test runs)"
+    )
     ap.add_argument("--grid", type=Path, help="default: the pilot's analysis/branch_grid.json")
     ap.add_argument("--task", type=int, help="array task (default: SLURM_ARRAY_TASK_ID)")
     ap.add_argument("--config", help="run this configuration name instead of a task's")
@@ -147,7 +181,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     started = time.time()
-    cfg = load_registry_entry(RUN_ID)
+    cfg = load_registry_entry(args.run_id)
+    if args.method is not None:
+        _main_frozen(args, cfg, started)
+        return
+    if args.run_id != RUN_ID:
+        raise SystemExit("a run other than row 6a needs --method (the frozen configurations)")
     gpath = args.grid or grid_path(args.tag)
     blob = gpath.read_bytes()
     grid = json.loads(blob)
@@ -172,9 +211,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         ci, shard = task_split(task, len(configs), cfg.shards)
         entry = configs[ci]
 
-    problems = shard_problems(load_problems(cfg), shard, cfg.shards)
-    out = run_root(cfg, args.tag) / entry["name"] / f"shard-{shard:03d}"
-    out.mkdir(parents=True, exist_ok=True)
     settings = {
         "config": entry,
         "brake": grid["brake"],
@@ -184,6 +220,41 @@ def main(argv: Sequence[str] | None = None) -> None:
         "max_rows": args.max_rows,
         "shards": cfg.shards,
     }
+    _shard_run(args, cfg, entry, settings, shard, str(gpath), started)
+
+
+def _main_frozen(args: argparse.Namespace, cfg, started: float) -> None:
+    from bob.analysis.branch_grid import BRAKE_PICK
+
+    entry = frozen_entry(args.method, cfg.dataset.name)
+    if args.list:
+        for s in range(cfg.shards):
+            print(s, entry["name"], f"shard {s}")
+        return
+    shard = args.shard if args.shard is not None else args.task
+    if shard is None:
+        env = os.environ.get("SLURM_ARRAY_TASK_ID")
+        if env is None:
+            raise SystemExit("give --shard, --task or run as a Slurm array task")
+        shard = int(env)
+    if not 0 <= shard < cfg.shards:
+        raise SystemExit(f"shard {shard} out of range for {cfg.shards} shards")
+    settings = {
+        "config": entry,
+        "brake": asdict(BRAKE_PICK),
+        "frozen": "FREEZE-1",
+        "cached_token_cap": args.cached_token_cap,
+        "probe_token_cap": args.probe_token_cap,
+        "max_rows": args.max_rows,
+        "shards": cfg.shards,
+    }
+    _shard_run(args, cfg, entry, settings, shard, None, started)
+
+
+def _shard_run(args, cfg, entry, settings, shard: int, gpath: str | None, started) -> None:
+    problems = shard_problems(load_problems(cfg), shard, cfg.shards)
+    out = run_root(cfg, args.tag) / entry["name"] / f"shard-{shard:03d}"
+    out.mkdir(parents=True, exist_ok=True)
     manifest_path = out / "manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -195,7 +266,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "tag": args.tag,
             "model": asdict(cfg.model),
             "sampling": asdict(cfg.sampling),
-            "grid_path": str(gpath),
+            "grid_path": gpath,
             "problem_ids": [p.problem_id for p in problems],
             "settings": settings,
             "sessions": [],
@@ -222,7 +293,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         _run(
             cfg,
             entry,
-            grid,
+            settings["brake"],
             args,
             todo,
             out,
@@ -238,7 +309,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     print(json.dumps({k: session.get(k) for k in ("n_done", "wall_s", "peak_alloc_gib")}))
 
 
-def _run(cfg, entry, grid, args, todo, out: Path, seed: int, session: dict, flush) -> None:
+def _run(cfg, entry, brake, args, todo, out: Path, seed: int, session: dict, flush) -> None:
     """Run the problems, saving each as it finishes. `session` (timing, memory, tokens) is
     updated and the manifest written after every problem, so a job killed by Slurm still
     leaves its GPU time on record."""
@@ -291,7 +362,7 @@ def _run(cfg, entry, grid, args, todo, out: Path, seed: int, session: dict, flus
         GROWTH_SLACK,
     )
     branch, eager = load_config(entry)
-    policy = BrakeParams(**grid["brake"]) if entry["method"] == "bob" else None
+    policy = BrakeParams(**brake) if entry["method"] in ("bob", "brake") else None
     stats = {"n_done": 0, "generated": 0, "processed": 0}
 
     def record(mem_peak_mib) -> None:

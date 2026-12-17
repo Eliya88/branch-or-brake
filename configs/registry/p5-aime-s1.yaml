@@ -1,0 +1,24 @@
+# P5 (spec D rows 6, 7b, 9): AIME 2024 + 2025 (60 problems), online seed 1, one sample, with
+# the FREEZE-1 configurations. Run by bob.orchestration.branch_sweep --method bob|eager|brake,
+# one array task per shard. All methods share the sample seeds (paired). The AIME branch
+# shape (2 concurrent / 3 total) comes from BRANCH_PICK_AIME and EAGER_PICK_AIME.
+run_id: p5-aime-s1
+spec_row: "6"
+method: branch-online
+backend: hf
+model:
+  id: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+  revision: 916b56a44061fd5cd7d6a8fb632557ed4f724f60
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: aime
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_new_tokens: 32768
+  n_samples: 1
+  seeds: [1]
+prompt_template_id: r1-math-v1
+shards: 6
+notes: Test run, after FREEZE-1 only. Shard 0 of bob and eager is the memory canary.
