@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 import torch
 
-from bob.grading.extract import answer_char_span, rewrap_probe_answer
+from bob.grading.extract import answer_char_span, normalize_answer, rewrap_probe_answer
 from bob.runtime.detokenize import IncrementalDetokenizer
 from bob.runtime.hf import Runtime, SeqBatch
 from bob.signals.probe_result import ProbeResult
@@ -63,29 +63,6 @@ TEMPLATES = {
 
 # Dynasor-style hedge check on the probe answer (to confirm on the pilot).
 _HEDGE_RE = re.compile(r"\b(wait|hmm|not sure|unsure|maybe|perhaps)\b|\?", re.IGNORECASE)
-
-
-def normalize_answer(boxed: str | None) -> str | None:
-    """Light normalization of a `\\boxed{...}` string for stability comparisons."""
-    if boxed is None:
-        return None
-    s = boxed[len("\\boxed{") : -1] if boxed.startswith("\\boxed{") else boxed
-    for a, b in (
-        ("\\left", ""),
-        ("\\right", ""),
-        ("\\!", ""),
-        ("\\,", ""),
-        ("\\;", ""),
-        ("\\ ", ""),
-        ("\\dfrac", "\\frac"),
-        ("\\tfrac", "\\frac"),
-        ("^{\\circ}", ""),
-        ("^\\circ", ""),
-        ("$", ""),
-    ):
-        s = s.replace(a, b)
-    s = "".join(s.split())
-    return s.rstrip(".")
 
 
 def is_hedge(answer_inner: str | None) -> bool:

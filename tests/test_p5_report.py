@@ -113,8 +113,14 @@ def test_cot_logs_match_benchmarks():
     for dataset, run_id in COT_LOGS.items():
         cfg = load_registry_entry(run_id)
         assert cfg.dataset.name == dataset and cfg.method == "cot"
-    p5 = load_registry_entry("p5-aime-s1")
-    cot = load_registry_entry(COT_LOGS[p5.dataset.name])
-    assert p5.sampling.max_new_tokens == cot.sampling.max_new_tokens
-    assert p5.prompt_template_id == cot.prompt_template_id
-    assert p5.model == cot.model
+    for run_id in ("p5-aime-s1", "p5-math45-s1"):
+        p5 = load_registry_entry(run_id)
+        cot = load_registry_entry(COT_LOGS[p5.dataset.name])
+        assert p5.sampling.max_new_tokens == cot.sampling.max_new_tokens
+        assert p5.prompt_template_id == cot.prompt_template_id
+        assert p5.model == cot.model
+        assert (p5.sampling.temperature, p5.sampling.top_p) == (
+            cot.sampling.temperature,
+            cot.sampling.top_p,
+        )
+        assert p5.sampling.seeds != cot.sampling.seeds  # online seeds differ from the logs

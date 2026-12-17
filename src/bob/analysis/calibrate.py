@@ -399,21 +399,28 @@ def _params_dict(p) -> dict[str, Any] | None:
     return None if p is None else asdict(p)
 
 
-def calibrate(
-    traces: list[Trace], max_new_tokens: int, workers: int = 1
-) -> tuple[dict[str, Any], pd.DataFrame]:
+def run_configs(
+    traces: list[Trace], configs: Sequence[Config], max_new_tokens: int, workers: int = 1
+) -> list[list[dict[str, Any]]]:
+    """`run_config` for every configuration, in forked workers where available."""
     global _TRACES
-    cap = 2 * max_new_tokens
-    configs, thr = build_configs(traces)
-    cot = run_config(traces, None, max_new_tokens)
     if workers > 1 and "fork" in mp.get_all_start_methods():
         _TRACES = traces  # inherited by the forked workers
         ctx = mp.get_context("fork")
         with ProcessPoolExecutor(workers, mp_context=ctx) as ex:
             per_cfg = list(ex.map(_run_one, [(c, max_new_tokens) for c in configs]))
         _TRACES = []
-    else:
-        per_cfg = [run_config(traces, c, max_new_tokens) for c in configs]  # no fork: serial
+        return per_cfg
+    return [run_config(traces, c, max_new_tokens) for c in configs]  # no fork: serial
+
+
+def calibrate(
+    traces: list[Trace], max_new_tokens: int, workers: int = 1
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    cap = 2 * max_new_tokens
+    configs, thr = build_configs(traces)
+    cot = run_config(traces, None, max_new_tokens)
+    per_cfg = run_configs(traces, configs, max_new_tokens, workers)
     cot_summary = summarize(cot, cot, cap)
     floor = cot_summary["accuracy"] - ACC_MARGIN
     results, frames = [], [pd.DataFrame(cot).assign(method="cot", config="cot")]
@@ -465,6 +472,31 @@ def _table(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def load_traces(
+    root: Path, center_path: Path, layer: int, annot: str = "annot", workers: int = 4
+) -> list[Trace]:
+    """Annotated traces of a P-Gen run, with labels, own grades and centered drift."""
+    with np.load(center_path) as z:
+        center, layers = z["center"], [int(x) for x in z["layers"]]
+    if layer not in layers:
+        raise SystemExit(f"layer {layer} not in the center's layers {layers}")
+    paths = annotation_files(root / annot)
+    labels = _labels_by_trace(root / "labels/probe_labels.jsonl")
+    correct = {
+        trace_name(s): s.get("correct")
+        for d in sorted(root.glob("shard-*"))
+        for s in runinfo.read_jsonl(d / "samples.jsonl")
+    }
+    jobs = [(c, center, layer, labels, correct) for c in _chunks(paths, workers * 4)]
+    traces: list[Trace] = []
+    with ProcessPoolExecutor(workers) as ex:
+        for part in ex.map(_load_part, jobs):
+            traces += part
+    traces.sort(key=lambda t: tuple(t.meta[k] for k in KEY))
+    print(f"loaded {len(traces)} traces", flush=True)
+    return traces
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--gen-run-id", default="p2-pilot-gen")
@@ -477,24 +509,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     cfg = load_registry_entry(args.gen_run_id)
     root = run_root(cfg, args.tag)
     out = root / "analysis"
-    with np.load(out / "center.npz") as z:
-        center, layers = z["center"], [int(x) for x in z["layers"]]
-    if args.layer not in layers:
-        raise SystemExit(f"layer {args.layer} not in the center's layers {layers}")
-    paths = annotation_files(root / args.annot)
-    labels = _labels_by_trace(root / "labels/probe_labels.jsonl")
-    correct = {
-        trace_name(s): s.get("correct")
-        for d in sorted(root.glob("shard-*"))
-        for s in runinfo.read_jsonl(d / "samples.jsonl")
-    }
-    jobs = [(c, center, args.layer, labels, correct) for c in _chunks(paths, args.workers * 4)]
-    traces: list[Trace] = []
-    with ProcessPoolExecutor(args.workers) as ex:
-        for part in ex.map(_load_part, jobs):
-            traces += part
-    traces.sort(key=lambda t: tuple(t.meta[k] for k in KEY))
-    print(f"loaded {len(traces)} traces", flush=True)
+    traces = load_traces(root, out / "center.npz", args.layer, args.annot, args.workers)
 
     report, frame = calibrate(traces, cfg.sampling.max_new_tokens, args.workers)
     report["run_id"] = cfg.run_id

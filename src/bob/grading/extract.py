@@ -79,3 +79,26 @@ def answer_char_span(generated: str) -> tuple[int, int] | None:
     if end is None:
         return None
     return open_idx + 1, end
+
+
+def normalize_answer(boxed: str | None) -> str | None:
+    """Light normalization of a `\\boxed{...}` string for stability comparisons."""
+    if boxed is None:
+        return None
+    s = boxed[len("\\boxed{") : -1] if boxed.startswith("\\boxed{") else boxed
+    for a, b in (
+        ("\\left", ""),
+        ("\\right", ""),
+        ("\\!", ""),
+        ("\\,", ""),
+        ("\\;", ""),
+        ("\\ ", ""),
+        ("\\dfrac", "\\frac"),
+        ("\\tfrac", "\\frac"),
+        ("^{\\circ}", ""),
+        ("^\\circ", ""),
+        ("$", ""),
+    ):
+        s = s.replace(a, b)
+    s = "".join(s.split())
+    return s.rstrip(".")

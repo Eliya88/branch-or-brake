@@ -1,0 +1,26 @@
+# P5 (spec D rows 6, 7b and the L4-5 half of 9): MATH-500 levels 4-5 (262 problems), online
+# seed 1, one sample, with the FREEZE-1 configurations. Run by
+# bob.orchestration.branch_sweep --method bob|eager|brake, one array task per shard. All
+# methods share the sample seeds (paired). MATH shape: BRANCH_PICK (b_max 3, 3 total) and
+# EAGER_PICK (M 4). Row 8 reuses these L4-5 results if code and config are FREEZE-1's.
+run_id: p5-math45-s1
+spec_row: "6"
+method: branch-online
+backend: hf
+model:
+  id: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+  revision: 916b56a44061fd5cd7d6a8fb632557ed4f724f60
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: math500
+  levels: [4, 5]
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_new_tokens: 16384
+  n_samples: 1
+  seeds: [1]
+prompt_template_id: r1-math-v1
+shards: 14
+notes: Test run, after FREEZE-1 only. About 19 problems per shard.
