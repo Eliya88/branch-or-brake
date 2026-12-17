@@ -6,7 +6,9 @@ T1 and T5 use the first 20 problems of a fixed MATH-500 subset (P0 cached MATH-5
 Every test here also passes on the tiny CPU model (tests/test_engine.py). On the real
 model, bf16 kernels are deterministic for a fixed batch shape, so T1 and T2 compare
 exactly. T5 compares online decisions with replay of the annotation, whose forwards run in
-other shapes, so up to 10% flipped traces are tolerated and every mismatch is printed.
+other shapes, so up to 10% flipped traces are tolerated and every mismatch is printed. T5
+runs two pre-freeze policies and the FREEZE-1 brake (`BRAKE_PICK`, with the `</think>`
+gate), which is the replay-online check of row 7 and the P4 exit.
 T11 in bf16 reports the median token at which a root trace decoded alone and decoded next
 to other rows first differ (spec: document it, fp32 equality is the CPU test).
 """
@@ -22,6 +24,7 @@ if not torch.cuda.is_available():
 
 from transformers import AutoTokenizer
 
+from bob.analysis.branch_grid import BRAKE_PICK
 from bob.controller.policy import BrakeParams
 from bob.data.prompts import prompt_token_ids
 from bob.replay.replay import replay
@@ -97,9 +100,17 @@ def test_t1_probes_do_not_change_decoding(rt, tok, questions):
     assert sum(c["probe"] is not None for r in probed for c in r["checkpoints"]) > 5
 
 
-@pytest.mark.parametrize("use_drift", [False, True])
-def test_t5_online_vs_replay(rt, tok, questions, use_drift):
-    params = BrakeParams(stability_k=2, lambda_c=0.9, use_drift=use_drift, probe_spacing=128)
+T5_POLICIES = {
+    "k2_l0.9_nodrift": BrakeParams(stability_k=2, lambda_c=0.9, use_drift=False, probe_spacing=128),
+    "k2_l0.9_drift": BrakeParams(stability_k=2, lambda_c=0.9, use_drift=True, probe_spacing=128),
+    # Row 7 / P4 exit: T5 repeated with the FREEZE-1 brake (`</think>` gate included).
+    "freeze1": BRAKE_PICK,
+}
+
+
+@pytest.mark.parametrize("policy", list(T5_POLICIES))
+def test_t5_online_vs_replay(rt, tok, questions, policy):
+    params = T5_POLICIES[policy]
     max_new = int(os.environ.get("BOB_T5_MAX_NEW", "4096"))
     eng = OnlineEngine(rt, tok, [EOS], OnlineConfig(max_new_tokens=max_new, drift_layer=21))
     reqs = [
@@ -125,8 +136,8 @@ def test_t5_online_vs_replay(rt, tok, questions, use_drift):
         probe_rep += rep["g_probe"]
         if rep["g_probe"] != on["g_probe"]:
             probe_gaps.append((on["g_probe"], rep["g_probe"]))
-    print(f"T5 (drift={use_drift}) decision mismatches {len(mismatched)}/{len(reqs)}:", mismatched)
-    print(f"T5 (drift={use_drift}) g_probe online {probe_on} replay {probe_rep} gaps:", probe_gaps)
+    print(f"T5 ({policy}) decision mismatches {len(mismatched)}/{len(reqs)}:", mismatched)
+    print(f"T5 ({policy}) g_probe online {probe_on} replay {probe_rep} gaps:", probe_gaps)
     assert len(mismatched) <= len(reqs) // 10, mismatched
     assert abs(probe_on - probe_rep) <= 0.05 * max(probe_on, 1), (probe_on, probe_rep)
     assert all(abs(o - r) <= max(4, 0.15 * o) for o, r in probe_gaps), probe_gaps
