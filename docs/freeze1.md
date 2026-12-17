@@ -1,6 +1,6 @@
 # FREEZE-1 pre-registration note
 
-Date: Dec 17, 2026. Code: `1b5e9ff` (picks in `src/bob/analysis/branch_grid.py`). Everything
+Date: Dec 17, 2026. Code: `2533703` (picks in `src/bob/analysis/branch_grid.py`). Everything
 below was chosen on the pilot (300 MATH-train problems, 60 per level, 4 samples each) and on
 40 pilot level 4-5 problems for the online branch sweep. No MATH-500 or AIME result, label or
 log statistic was used. The Objective 2 test stage, the P4 replays and the P5/P6 test runs
@@ -14,6 +14,8 @@ start only after the FREEZE-1 tag.
 | Sampling | temperature 0.6, top-p 0.95, prompt template `r1-math-v1` |
 | Per-branch cap | MATH-500 16,384, AIME 32,768 new tokens (the CoT caps) |
 | Per-problem cap | 2 x the per-branch cap: 32,768 (MATH-500), 65,536 (AIME), all branches summed (B.6 rule 9, confirmed: no brake configuration reached it on the pilot, max 19,273) |
+| Cached-token cap | 72,000 per GPU, probe prefix copies in micro-batches of at most 12,000 tokens. A problem must fit alone: rows x (prompt + per-branch cap + 512) + probe reserve <= 72,000 |
+| Branching shape | MATH-500: Branch-or-Brake b_max 3, EAGer-style M 4. AIME: 2 sequences decoding at once and 3 in total for both methods (section 4) |
 | Probe | DEER wording `\n\n**Final Answer**\n\boxed`, geometric-mean confidence over the answer tokens inside the braces |
 | Checkpoints | detector checkpoints (paragraph break or transition word, min segment 32, interval fallback 256) |
 | Accuracy floor rule | minimum mean total generated tokens subject to pilot accuracy >= CoT - 1 pp |
@@ -85,6 +87,23 @@ forks at most once, into three branches.
 to tau_H q90), at most M = 4 sequences per problem, unweighted majority vote, no brake, no
 pruning.
 
+**AIME rule.** At AIME's per-branch cap of 32,768 only two rows of one problem fit the
+cached-token cap, so neither b_max 3 nor M 4 can run there. The per-branch cap stays 32,768
+(problem cap 65,536) and both methods get the same shape, two sequences decoding at once and
+three in total:
+
+* Branch-or-Brake (`BRANCH_PICK_AIME`): `BRANCH_PICK` with b_max 2. max_total_branches stays
+  3, so each fork adds one child while there is room.
+* EAGer-style (`EAGER_PICK_AIME`): theta 3.3206, max_concurrent 2, max_sequences 3. A third
+  sequence can start only after one of the first two has finished. Unweighted vote ties go
+  to the answer with the larger summed group confidence of its supporters, then to the
+  lowest branch id. With two or three ballots a lowest-id tie-break would hand most ties to
+  the root. The group-confidence tie-break gives EAGer a slightly better vote than plain
+  majority, which is conservative for H2/H3 comparisons, and the report says so.
+
+MATH-500 uses `BRANCH_PICK` and `EAGER_PICK` unchanged (lowest-id tie-break, no concurrency
+cap). Neither AIME shape was run in row 6a, which used MATH L4-5 at 16,384.
+
 ### Pass 1 and pass 2 (both reported)
 
 | Pass | Configuration | Accuracy | Oracle | Mean generated | vs CoT | Branches | Branched | Problem-cap stops |
@@ -136,14 +155,19 @@ H2's comparator is brake-only ours online with the same per-branch seeds (row 7b
 8. EAGer-style: M = 4 instead of 32 (memory), no reallocation of leftover budget across
    problems (jobs are sharded by problem).
 9. EAT stops take the deer probe answer at that position.
+10. AIME branching shape (memory): Branch-or-Brake b_max 2, EAGer-style 2 concurrent and 3
+    total sequences with a group-confidence tie-break, instead of b_max 3 and M 4. This is
+    the spec's first P5 fallback (B_max = 2), applied to both methods so they keep the same
+    budget of rows.
 
-## 7. Open before the tag
+## 7. Checks after the tag (engineering, no threshold changes)
 
-* **AIME memory.** The memory guard needs rows x (prompt + per-branch cap + 512) + reserve
-  <= 72,000 cached tokens. At AIME's 32,768 cap only 2 rows fit, so neither b_max 3 nor
-  EAGer M = 4 runs on AIME as frozen. The spec's first P5 fallback is B_max = 2. The rule for
-  AIME (for example b_max 2 and M 2 for both methods, MATH-500 unchanged) must be fixed here
-  before the tag.
+* **AIME canary (P5, Gate G3).** With 2 rows at 32k the cache holds about 67.6k tokens. A
+  probe at a prefix of about 30k exceeds the 12,000-token probe micro-batch cap and runs
+  alone, so its copied prefix adds about 30k tokens (roughly 98k tokens, about 5.5 GB of
+  cache next to 15.3 GB of weights). Run one AIME shard of each method first and check that
+  peak memory stays under 24 GB with `expandable_segments:True`. If it does not, the fix is
+  in the engine's memory handling, not in the frozen thresholds.
 
 ## 8. Frozen artifacts
 
