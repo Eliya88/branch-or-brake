@@ -145,7 +145,7 @@ def references(pilot_root: Path, problem_ids: set[str]) -> dict[str, Any]:
     return out
 
 
-def _grade_rows(rows: list[dict[str, Any]], gold: dict[str, str], workers: int) -> None:
+def grade_rows(rows: list[dict[str, Any]], gold: dict[str, str], workers: int) -> None:
     pairs: list[tuple[str, str]] = []
     for r in rows:
         pairs.append((r["answer"] or "", gold[r["problem_id"]]))
@@ -192,7 +192,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if not rows:
             print(f"{entry['name']}: no results yet")
             continue
-        _grade_rows(rows, gold, args.workers)
+        grade_rows(rows, gold, args.workers)
         results.append(
             {
                 "method": entry["method"],
