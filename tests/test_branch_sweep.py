@@ -354,3 +354,13 @@ def test_revote_and_same_weights():
     split["branches"][0]["group_conf"] = 0.0  # weight 0 is not counted
     assert revote(split, "group_conf") is True
     assert revote({"branches": [_branch(0, None, False, 1.0, 1.0)]}, "group_conf") is False
+
+
+def test_freeze1_branch_pick_matches_cap3_defaults():
+    from bob.analysis.branch_grid import BRANCH_PICK, EAGER_PICK, PASS2_TOTAL_CAP
+
+    b = BRANCH_PICK
+    assert b.max_total_branches == PASS2_TOTAL_CAP and b.root_cooldown and b.prune_s
+    assert (b.lambda_low, b.b_max, b.n_new, b.cooldown, b.r_min) == (0.9, 3, 2, 2, 2048)
+    assert b.vote_weight == "group_conf" and b.lambda_low <= BRAKE_PICK.lambda_c
+    assert EAGER_PICK.max_sequences == EAGER_M

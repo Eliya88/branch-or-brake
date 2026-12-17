@@ -91,6 +91,18 @@ BRAKE_PICK = BrakeParams(
     use_drift=False,
     reads_think_close=True,
 )
+# FREEZE-1 branch side (row 6a pass 2, user choice Dec 17): bob_tq90_l0.9_prune_cap3, the
+# rule's pick over both passes (report job 25619378: accuracy 0.875, 3,147 tokens on the 40
+# pilot L4-5 problems against CoT 0.869 and 4,990). Values copied from the pilot's
+# branch_grid.json (a386cfc). The EAGer-style baseline is the rule's pick, eager_rq90.
+BRANCH_PICK = BranchParams(
+    tau_h=0.7041933438934752,
+    lambda_low=0.9,
+    max_total_branches=3,
+    root_cooldown=True,
+    prune_s=9.162273694155738,
+)
+EAGER_PICK = EagerParams(theta=3.3205885887145996, max_sequences=4)
 LEVELS = (4, 5)
 TAU_QUANTILES = (0.5, 0.75, 0.9)
 LAMBDA_LOW = 0.9
