@@ -14,11 +14,12 @@ pilot mean hidden state, as in FREEZE-1.
 Replays use the annotated traces (4 per MATH-500 problem, 8 per AIME problem) and score them
 as in calibration (`calibrate.summarize`, CoT replayed on the same traces as the reference).
 Each configuration also gets a paired bootstrap against that CoT over problems (per-problem
-means over the annotated samples, 10,000 resamples), pooled and per AIME year.
+means over the annotated samples, 10,000 resamples), pooled, per AIME year and per MATH level.
 
 Majority@N uses every logged sample (8 or 16 per problem): for each N, the expected accuracy
 over all N-subsets of a problem's samples (a random 5,000 when there are more), voting on
-the normalized extracted answer, ties to the answer of the lowest sample index. Mean tokens
+the normalized extracted answer, ties broken uniformly at random (the expectation over the
+tied answers), so the result does not depend on the sample order. Mean tokens
 are N times the problem's mean generated tokens. Majority@1 is CoT over all samples.
 
 Output, under `<run>/main/analysis/`: `p4_replay.json` and `p4_replay_traces.parquet`.
@@ -50,7 +51,7 @@ from bob.controller.baselines import EatParams
 from bob.controller.policy import BrakeParams
 from bob.grading.extract import normalize_answer
 from bob.orchestration import runinfo
-from bob.orchestration.generate import DEFAULT_TAG, run_root
+from bob.orchestration.generate import DEFAULT_TAG, load_problems, run_root
 from bob.orchestration.registry import load_registry_entry
 
 PILOT_RUN = "p2-pilot-gen"
@@ -100,19 +101,23 @@ def per_problem(rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
     )
 
 
-def majority_correct(answers: Sequence[str | None], correct: Sequence[bool]) -> bool:
-    """Majority vote over normalized answers, ties to the lowest index. No answer: wrong."""
-    counts: dict[str, int] = {}
-    first: dict[str, int] = {}
-    for i, a in enumerate(answers):
-        if a is None:
-            continue
-        counts[a] = counts.get(a, 0) + 1
-        first.setdefault(a, i)
-    if not counts:
-        return False
-    top = min(counts, key=lambda a: (-counts[a], first[a]))
-    return bool(correct[first[top]])
+def majority_correct(answers: Sequence[str | None], correct: Sequence[bool]) -> float:
+    """Expected correctness of a majority vote over normalized answers.
+
+    Ties are broken uniformly at random, so the result is the mean over the tied top answers
+    (each answer's correctness is the mean over the samples that gave it). Symmetric ties
+    make Majority@N invariant to the order of the samples. Missing or empty answers do not
+    vote, and no answer at all is wrong.
+    """
+    members: dict[str, list[bool]] = {}
+    for a, ok in zip(answers, correct, strict=True):
+        if a:
+            members.setdefault(a, []).append(bool(ok))
+    if not members:
+        return 0.0
+    top = max(len(v) for v in members.values())
+    tied = [v for v in members.values() if len(v) == top]
+    return float(np.mean([np.mean(v) for v in tied]))
 
 
 def majority_at_n(
@@ -177,7 +182,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     cot_rows = run_config(traces, None, max_new)
     per_cfg = run_configs(traces, configs, max_new, args.workers)
     cot_pp = per_problem(cot_rows)
-    groups = subsets(cfg.dataset.name, sorted(cot_pp.index))
+    levels = {p.problem_id: p.level for p in load_problems(cfg)}
+    groups = subsets(cfg.dataset.name, sorted(cot_pp.index), levels)
 
     results, frames = [], [pd.DataFrame(cot_rows).assign(method="cot", config="cot")]
     for c, rows in zip(configs, per_cfg, strict=True):

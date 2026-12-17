@@ -64,10 +64,17 @@ def test_frozen_configs_missing_name_raises():
 
 
 def test_majority_correct_ties_and_missing():
-    assert majority_correct(["1", "2", "2"], [True, False, False]) is False
-    assert majority_correct(["1", "2", "2", "1"], [True, False, False, True]) is True  # tie: lowest
-    assert majority_correct([None, None], [False, False]) is False
-    assert majority_correct([None, "3"], [False, True]) is True
+    assert majority_correct(["1", "2", "2"], [True, False, False]) == 0.0
+    assert majority_correct(["1", "2", "2", "1"], [True, False, False, True]) == 0.5  # 2-2 tie
+    assert majority_correct(["1", "2", "3"], [True, False, False]) == pytest.approx(1 / 3)
+    assert majority_correct([None, None], [False, False]) == 0.0
+    assert majority_correct([None, "3"], [False, True]) == 1.0
+    assert majority_correct(["", "", "3"], [False, False, True]) == 1.0  # empty box: no vote
+
+
+def test_majority_correct_is_order_invariant():
+    ans, ok = ["1", "2", "2", "1"], [True, False, False, True]
+    assert majority_correct(ans, ok) == majority_correct(ans[::-1], ok[::-1])
 
 
 def _samples():
@@ -102,10 +109,10 @@ def test_majority_at_n_exact_expectation():
     m = majority_at_n(_samples(), [1, 2, 4])
     assert m[1].loc["p", "correct"] == pytest.approx(0.5)
     assert m[1].loc["q", "correct"] == 0.0
-    # pairs: (0,1) ok, (2,3) wrong, the 4 mixed pairs tie -> lowest index: (0,2),(0,3),(1,2),(1,3) ok
-    assert m[2].loc["p", "correct"] == pytest.approx(5 / 6)
+    # pairs: (0,1) ok, (2,3) wrong, the 4 mixed pairs tie -> 1/2 each: (1 + 0 + 4 / 2) / 6
+    assert m[2].loc["p", "correct"] == pytest.approx(0.5)
     assert m[2].loc["p", "total_generated"] == pytest.approx(50)
-    assert m[4].loc["p", "correct"] == 1.0
+    assert m[4].loc["p", "correct"] == 0.5  # 2-2 tie
     assert "q" not in m[2].index
 
 

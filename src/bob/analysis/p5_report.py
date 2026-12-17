@@ -18,8 +18,10 @@ answer, and compares:
 
 Statistics follow spec E: a paired bootstrap over problems with 10,000 resamples. Results
 are first averaged per problem over seeds and samples, which is the problem-clustered
-bootstrap. AIME is reported pooled and per year. `p_one_sided` is the fraction of resamples
-whose difference is <= 0 (the H2 p-value when the first method is Branch-or-Brake).
+bootstrap. AIME is reported pooled and per year, MATH pooled, per level and per level band.
+`p_one_sided` is the fraction of resamples whose difference is <= 0 (the H2 p-value when the
+first method is Branch-or-Brake). The H2 test pooled over benchmarks and seeds is
+`bob.analysis.h2_pooled`.
 
 The report runs on partial results too: `complete` says whether each method has every
 (problem, seed, sample), and comparisons use only the problems present in both sides.
@@ -130,12 +132,28 @@ def paired_bootstrap(
     }
 
 
-def subsets(dataset: str, problem_ids: Sequence[str]) -> dict[str, set[str]]:
-    """Problem subsets to report: all, plus each year on AIME (ids start with the year)."""
+LEVEL_BANDS = {"L1-3": (1, 2, 3), "L4-5": (4, 5)}
+
+
+def subsets(
+    dataset: str, problem_ids: Sequence[str], levels: dict[str, int | None] | None = None
+) -> dict[str, set[str]]:
+    """Problem subsets to report: all, plus each year on AIME (ids start with the year), and
+    on MATH each level present (`L1`..`L5`) and each level band with more than one level
+    present (`L1-3`, `L4-5`) when `levels` (problem id -> level) is given."""
     out = {"all": set(problem_ids)}
     if dataset == "aime":
         for y in sorted({p[:4] for p in problem_ids}):
             out[y] = {p for p in problem_ids if p.startswith(y)}
+    if levels:
+        present = sorted({levels[p] for p in problem_ids if levels.get(p) is not None})
+        if len(present) > 1:
+            for lv in present:
+                out[f"L{lv}"] = {p for p in problem_ids if levels.get(p) == lv}
+            for band, lvs in LEVEL_BANDS.items():
+                ids = {p for p in problem_ids if levels.get(p) in lvs}
+                if len({levels[p] for p in ids}) > 1 and ids != out["all"]:
+                    out[band] = ids
     return out
 
 
@@ -210,6 +228,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     problems = load_problems(cfg)
     gold = {p.problem_id: p.gold for p in problems}
     ids = [p.problem_id for p in problems]
+    levels = {p.problem_id: p.level for p in problems}
     expected = n_expected(cfg, len(problems))
     cap = 2 * cfg.sampling.max_new_tokens
 
@@ -254,7 +273,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "truncation_rate": float((cot.truncated * cot.n_samples).sum() / cot.n_samples.sum()),
         },
         "methods": methods,
-        "comparisons": compare(tables, cot, subsets(cfg.dataset.name, ids), args.resamples),
+        "comparisons": compare(tables, cot, subsets(cfg.dataset.name, ids, levels), args.resamples),
     }
     out = root / "analysis"
     out.mkdir(parents=True, exist_ok=True)

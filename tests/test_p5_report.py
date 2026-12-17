@@ -94,6 +94,17 @@ def test_subsets_by_aime_year():
     assert set(subsets("math500", ["a"])) == {"all"}
 
 
+def test_subsets_by_math_level():
+    levels = {"a": 1, "b": 3, "c": 4, "d": 5, "e": 5}
+    s = subsets("math500", list(levels), levels)
+    assert set(s) == {"all", "L1", "L3", "L4", "L5", "L1-3", "L4-5"}
+    assert s["L5"] == {"d", "e"} and s["L4-5"] == {"c", "d", "e"} and s["L1-3"] == {"a", "b"}
+    # an L4-5 run: per level, but no band equal to `all`
+    s45 = subsets("math500", ["c", "d", "e"], levels)
+    assert set(s45) == {"all", "L4", "L5"}
+    assert set(subsets("math500", ["d", "e"], levels)) == {"all"}  # one level only
+
+
 def test_compare_pairs_present_methods_only():
     ids = ["2024-I-1", "2025-I-1"]
     cot = _table([0.5, 0.25], [1000, 2000], ids)
