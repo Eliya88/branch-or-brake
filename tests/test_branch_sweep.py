@@ -3,6 +3,7 @@
 import json
 import math
 import random
+from dataclasses import asdict, replace
 
 import numpy as np
 import pytest
@@ -364,3 +365,37 @@ def test_freeze1_branch_pick_matches_cap3_defaults():
     assert (b.lambda_low, b.b_max, b.n_new, b.cooldown, b.r_min) == (0.9, 3, 2, 2, 2048)
     assert b.vote_weight == "group_conf" and b.lambda_low <= BRAKE_PICK.lambda_c
     assert EAGER_PICK.max_sequences == EAGER_M
+    assert EAGER_PICK.max_concurrent is None and EAGER_PICK.tie_break == "branch_id"
+
+
+def test_freeze1_aime_rule_fits_memory():
+    from bob.analysis.branch_grid import (
+        BRANCH_PICK,
+        BRANCH_PICK_AIME,
+        EAGER_PICK,
+        EAGER_PICK_AIME,
+    )
+
+    assert BRANCH_PICK_AIME == replace(BRANCH_PICK, b_max=2)
+    assert BRANCH_PICK_AIME.max_total_branches == 3
+    assert (EAGER_PICK_AIME.max_concurrent, EAGER_PICK_AIME.max_sequences) == (2, 3)
+    assert EAGER_PICK_AIME.theta == EAGER_PICK.theta
+    assert EAGER_PICK_AIME.tie_break == "group_conf"
+    for b, e, max_new in (
+        (BRANCH_PICK_AIME, EAGER_PICK_AIME, 32_768),
+        (BRANCH_PICK, EAGER_PICK, 16_384),
+    ):
+        for entry in (
+            {"name": "b", "branch": asdict(b), "eager": None},
+            {"name": "e", "branch": None, "eager": asdict(e)},
+        ):
+            check_memory(entry, 400, max_new, 60, CACHED_TOKEN_CAP, slack=512)
+    with pytest.raises(SystemExit):  # the MATH-500 picks would not fit at the AIME cap
+        check_memory(
+            {"name": "b", "branch": asdict(BRANCH_PICK), "eager": None},
+            400,
+            32_768,
+            60,
+            CACHED_TOKEN_CAP,
+            slack=512,
+        )

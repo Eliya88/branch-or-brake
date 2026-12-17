@@ -338,7 +338,8 @@ class OnlineEngine:
                 if r.eager_checked == len(r.ids):
                     continue
                 r.eager_checked = len(r.ids)
-                if eager_should_fork(ent[i], len(r.prob.branches), self._eager):
+                n_active = len(r.prob.active())
+                if eager_should_fork(ent[i], len(r.prob.branches), self._eager, n_active):
                     self._fork(batch, rows, r, 1, "eager", None)
                     ent.append(ent[i])
                     conf.append(conf[i])
@@ -665,11 +666,19 @@ class OnlineEngine:
         g = b["own_group_conf"] if mode == "own_group_conf" else b["group_conf"]
         return 0.0 if g is None or math.isnan(g) else float(g)
 
+    def _tie(self, b: dict[str, Any]) -> float:
+        """Tie-break score of a finished branch: its group confidence for EAGer-style with
+        `tie_break="group_conf"`, else 0 (ties go to the lowest branch id)."""
+        if self._eager is None or self._eager.tie_break != "group_conf":
+            return 0.0
+        g = b["group_conf"]
+        return 0.0 if g is None or math.isnan(g) else float(g)
+
     def _finish_problem(self, prob: _Problem) -> None:
         bs = [b.result for b in prob.branches]
         root = bs[0]
         ballots = [
-            Ballot(b["branch_id"], b["answer"], b["normalized"], self._weight(b))
+            Ballot(b["branch_id"], b["answer"], b["normalized"], self._weight(b), self._tie(b))
             for b in bs
             if b["stop_reason"] != "pruned"
         ]

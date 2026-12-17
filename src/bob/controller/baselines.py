@@ -53,16 +53,41 @@ class EatTracker:
         return self.n >= self.warmup and self.var < self.params.delta
 
 
+EAGER_TIE_BREAKS = ("branch_id", "group_conf")
+
+
 @dataclass(frozen=True)
 class EagerParams:
     theta: float = 2.0  # token-entropy threshold (nats), tuned on the pilot (row 6a)
     max_sequences: int = 8  # cap M on sequences per problem, root included
+    # Cap on unfinished sequences at once (None: max_sequences). FREEZE-1 AIME: 2 of 3, the
+    # same 2 concurrent / 3 total as Branch-or-Brake there.
+    max_concurrent: int | None = None
+    # Unweighted vote ties: "branch_id" (the lowest supporting branch wins) or "group_conf"
+    # (the larger summed group confidence of the supporters wins, then branch id).
+    tie_break: str = "branch_id"
 
     def __post_init__(self) -> None:
         if self.max_sequences < 1:
             raise ValueError("max_sequences must be >= 1")
+        if self.max_concurrent is not None and not 1 <= self.max_concurrent <= self.max_sequences:
+            raise ValueError("need 1 <= max_concurrent <= max_sequences")
+        if self.tie_break not in EAGER_TIE_BREAKS:
+            raise ValueError(f"tie_break must be one of {EAGER_TIE_BREAKS}")
+
+    @property
+    def max_rows(self) -> int:
+        """The most sequences of one problem decoding at once."""
+        return self.max_sequences if self.max_concurrent is None else self.max_concurrent
 
 
-def eager_should_fork(token_entropy: float, n_sequences: int, params: EagerParams) -> bool:
-    """Fork before sampling this token: high entropy and room under the cap."""
-    return token_entropy >= params.theta and n_sequences < params.max_sequences
+def eager_should_fork(
+    token_entropy: float, n_sequences: int, params: EagerParams, n_active: int = 1
+) -> bool:
+    """Fork before sampling this token: high entropy and room under both caps
+    (`n_sequences` ever created, `n_active` still decoding)."""
+    return (
+        token_entropy >= params.theta
+        and n_sequences < params.max_sequences
+        and n_active < params.max_rows
+    )

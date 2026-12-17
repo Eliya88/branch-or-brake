@@ -68,7 +68,8 @@ def max_rows_per_problem(entry: dict[str, Any]) -> int:
     if entry.get("branch"):
         return int(entry["branch"]["b_max"])
     if entry.get("eager"):
-        return int(entry["eager"]["max_sequences"])
+        e = entry["eager"]
+        return int(e.get("max_concurrent") or e["max_sequences"])
     return 1
 
 

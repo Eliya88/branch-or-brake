@@ -270,6 +270,22 @@ def test_eager_forks_up_to_m_and_votes_unweighted(rt, tokenizer):
     assert sum(res["vote"]["weights"].values()) == res["vote"]["n_ballots"]
 
 
+def test_eager_concurrency_cap(rt, tokenizer):
+    # max_concurrent 1: the root alone is decoding, so it never forks.
+    one = EagerParams(theta=-1.0, max_sequences=4, max_concurrent=1)
+    (res,) = engine(rt, tokenizer, max_new_tokens=40).run(
+        requests(tokenizer), policy=None, eager=one
+    )
+    assert res["n_branches"] == 1
+    # The AIME shape: 2 decoding at once, 3 in total, ties by group confidence.
+    two = EagerParams(theta=-1.0, max_sequences=3, max_concurrent=2, tie_break="group_conf")
+    (res,) = engine(rt, tokenizer, max_new_tokens=40).run(
+        requests(tokenizer), policy=None, eager=two
+    )
+    check_tree(res)
+    assert 2 <= res["n_branches"] <= 3
+
+
 def test_eviction_of_a_branching_problem(rt, tokenizer):
     reqs = requests(tokenizer, n=2)
     roomy = engine(rt, tokenizer, temperature=0.0, max_new_tokens=60)

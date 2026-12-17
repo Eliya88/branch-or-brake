@@ -58,7 +58,7 @@ import json
 import math
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 import numpy as np
@@ -103,6 +103,14 @@ BRANCH_PICK = BranchParams(
     prune_s=9.162273694155738,
 )
 EAGER_PICK = EagerParams(theta=3.3205885887145996, max_sequences=4)
+# FREEZE-1 AIME rule (user choice Dec 17): the per-branch cap stays 32,768 (problem cap
+# 65,536), and only 2 rows of a problem fit the 72k cached-token cap. Both methods get
+# 2 sequences decoding at once and 3 in total. Branch-or-Brake: b_max 2 (each fork adds one
+# child). EAGer-style: max_concurrent 2, max_sequences 3, and unweighted ties broken by the
+# summed group confidence of the supporters (with 2 or 3 ballots a lowest-id tie-break
+# would hand most ties to the root). MATH-500 uses BRANCH_PICK and EAGER_PICK unchanged.
+BRANCH_PICK_AIME = replace(BRANCH_PICK, b_max=2)
+EAGER_PICK_AIME = replace(EAGER_PICK, max_sequences=3, max_concurrent=2, tie_break="group_conf")
 LEVELS = (4, 5)
 TAU_QUANTILES = (0.5, 0.75, 0.9)
 LAMBDA_LOW = 0.9

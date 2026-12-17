@@ -3,7 +3,9 @@
 answer = argmax over normalized answers of the summed branch weights. Ballots without a
 normalized answer do not vote. A tie goes to the answer whose lowest supporting branch id
 is smallest (the root's answer wins a tie it is part of), so the result does not depend on
-the order branches finished in. The margin is (top - runner-up) / total weight, 1.0 with a
+the order branches finished in. Ballots may carry a `tiebreak` score (EAGer-style with
+`tie_break="group_conf"`): tied answers are then ordered by the summed score of their
+supporters first, and by branch id after that. The margin is (top - runner-up) / total weight, 1.0 with a
 single answer and 0.0 with no ballots.
 """
 
@@ -19,6 +21,7 @@ class Ballot:
     answer: str | None  # the re-wrapped `\boxed{...}` answer
     normalized: str | None
     weight: float
+    tiebreak: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -35,11 +38,13 @@ def vote(ballots: Sequence[Ballot]) -> VoteResult:
     if not valid:
         return VoteResult(None, None, 0.0, 0)
     weights: dict[str, float] = {}
+    second: dict[str, float] = {}
     first: dict[str, Ballot] = {}
     for b in sorted(valid, key=lambda b: b.branch_id):
         weights[b.normalized] = weights.get(b.normalized, 0.0) + b.weight
+        second[b.normalized] = second.get(b.normalized, 0.0) + b.tiebreak
         first.setdefault(b.normalized, b)
-    order = sorted(weights, key=lambda a: (-weights[a], first[a].branch_id))
+    order = sorted(weights, key=lambda a: (-weights[a], -second[a], first[a].branch_id))
     top = order[0]
     total = sum(weights.values())
     runner = weights[order[1]] if len(order) > 1 else 0.0

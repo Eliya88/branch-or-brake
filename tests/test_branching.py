@@ -121,6 +121,24 @@ def test_eager_fork_rule():
     assert eager_should_fork(2.5, 3, p)
     assert not eager_should_fork(1.5, 3, p)
     assert not eager_should_fork(2.5, 4, p)
+    c = EagerParams(theta=2.0, max_sequences=3, max_concurrent=2)
+    assert c.max_rows == 2 and p.max_rows == 4
+    assert eager_should_fork(2.5, 1, c, n_active=1)
+    assert not eager_should_fork(2.5, 2, c, n_active=2)  # two decoding: wait
+    assert eager_should_fork(2.5, 2, c, n_active=1)  # one finished: room again
+    assert not eager_should_fork(2.5, 3, c, n_active=1)  # three created: done
+    with pytest.raises(ValueError):
+        EagerParams(max_sequences=3, max_concurrent=4)
+    with pytest.raises(ValueError):
+        EagerParams(tie_break="probe_conf")
+
+
+def test_vote_tiebreak_score():
+    a, b = Ballot(0, r"\boxed{3}", "3", 1.0, 0.2), Ballot(1, r"\boxed{4}", "4", 1.0, 0.9)
+    assert vote([a, b]).normalized == "4"  # tied weight, larger group confidence
+    assert vote([Ballot(0, "x", "3", 1.0), Ballot(1, "y", "4", 1.0)]).normalized == "3"
+    c = Ballot(2, r"\boxed{3}", "3", 1.0, 0.1)
+    assert vote([a, b, c]).normalized == "3"  # weight decides first
 
 
 def test_group_confidence_matches_brute_force():
