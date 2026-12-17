@@ -22,6 +22,9 @@ forced answers), so the report gives the count of such stops and the largest ove
 
 Timing and memory come from each shard's manifest (the early Gate G3 check).
 
+The pick runs over every configuration (passes 1 and 2). `chosen_pass1` repeats it over
+pass 1 alone, so the note can show what the extra pass changed.
+
 Output: `<row6a run>/<tag>/analysis/row6a_report.json`.
 """
 
@@ -194,6 +197,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             {
                 "method": entry["method"],
                 "name": entry["name"],
+                "pass": entry.get("pass", 1),
                 "candidate": True,
                 "params": entry["branch"] or entry["eager"],
                 **summarize_config(rows, len(problems), cap),
@@ -227,6 +231,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "accuracy_floor": floor,
         "grid": {k: v for k, v in grid.items() if k != "configs"},
         "chosen": choose(results, floor) if results else {},
+        "chosen_pass1": choose([r for r in results if r["pass"] == 1], floor) if results else {},
         "configs": results,
     }
     out = root / "analysis"
@@ -247,13 +252,14 @@ def _table(report: dict[str, Any]) -> str:
     lines.append(f"floor {report['accuracy_floor']:.4f}")
     for r in report["configs"]:
         lines.append(
-            f"{r['name']:22s} n {r['n']:2d} acc {r['accuracy']:.4f} oracle "
+            f"p{r['pass']} {r['name']:26s} n {r['n']:2d} acc {r['accuracy']:.4f} oracle "
             f"{r['oracle_accuracy']:.4f} tok {r['mean_total_generated']:7.0f} "
             f"br {r['mean_branches']:.2f} ({r['branched_rate']:.2f}) "
             f"pruned {r['mean_pruned']:.2f} own-vote {r['accuracy_own_group_conf_vote']:.4f} "
             f"GPU-h {r['gpu_hours']:.2f} peak {r.get('peak_alloc_gib', np.nan):.1f} GiB"
         )
     lines.append("chosen: " + json.dumps(report["chosen"]))
+    lines.append("chosen, pass 1 only: " + json.dumps(report["chosen_pass1"]))
     return "\n".join(lines)
 
 

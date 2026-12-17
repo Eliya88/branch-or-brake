@@ -197,16 +197,26 @@ def test_build_grid_shape_and_rate_matching():
     assert check["replaced_by_tq90"] == (
         check["fire_rate_q75_l0.99"] < check["fire_rate_q75_l0.9"] * 1.15
     )
-    assert sum(c["method"] == "bob" for c in grid["configs"]) == 4
-    assert sum(c["method"] == "eager" for c in grid["configs"]) == 4
-    assert len(set(names)) == 8
+    pass1 = [c for c in grid["configs"] if "pass" not in c]
+    assert sum(c["method"] == "bob" for c in pass1) == 4
+    assert sum(c["method"] == "eager" for c in pass1) == 4
+    assert grid["configs"][:8] == pass1  # pass 1 keeps its array tasks
+    pass2 = grid["configs"][8:]
+    assert [c["name"] for c in pass2] == ["bob_tq90_l0.9_prune", "bob_tq90_l0.9_prune_cap3"]
+    for c in pass2:
+        b = c["branch"]
+        assert c["pass"] == 2 and c["method"] == "bob"
+        assert b["tau_h"] == tau["q90"] and b["prune_s"] == grid["prune_s"]
+        assert b["lambda_low"] == 0.9 and b["root_cooldown"]
+    assert [c["branch"]["max_total_branches"] for c in pass2] == [6, 3]
+    assert len(set(names)) == 10
     for c in grid["configs"]:
         b, e = load_config(c)
         if c["method"] == "bob":
             assert e is None and b.lambda_low <= BRAKE_PICK.lambda_c and b.root_cooldown
         else:
             assert b is None and e.max_sequences == EAGER_M
-    prune = [c for c in grid["configs"] if c["name"].endswith("_prune")]
+    prune = [c for c in grid["configs"] if "_prune" in c["name"]]
     assert prune[0]["branch"]["prune_s"] == grid["prune_s"]
     json.dumps(grid, allow_nan=False)
 

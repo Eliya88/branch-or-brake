@@ -31,6 +31,16 @@ theta matched to tau_H at q50, q75 and q90, plus the EAGer paper's initial theta
 Every BoB configuration uses a root cooldown (see ROOT_COOLDOWN), so firing rates count
 probes from the cooldown-th on.
 
+Pass 2 (Dec 17, decided after the pass-1 report on the same 40 pilot problems, no test data).
+Pass 1 (the 4 + 4 configurations above, job 25617247) found that only the pruned BoB
+configuration clears the accuracy floor (the unpruned ones lose correct answers in the vote:
+oracle 0.875-0.95, accuracy 0.825-0.85), and that tau_H at q75 spends more tokens than CoT
+(6,336 against 4,990 for the pruned one, 2.85 branches per problem). lambda_low 0.99 was
+kept by the redundancy rule, so tau_H at q90 never ran. Pass 2 adds two sparser pruned
+configurations, appended after pass 1 so pass-1 array tasks keep their indices:
+tau_H at q90 with pruning, and the same with max_total_branches 3 (at most one fork, a
+3-way tree). Pass-2 entries carry `"pass": 2`. Pass-1 entries carry no `pass` key.
+
 Diagnostics (not used for the grid): the same firing statistics on the level 1-3 pilot
 traces, which row 6a does not run but MATH-500 does. The first probed checkpoint always has
 k <= 1 < K, so the uncertainty arm holds there and an easy problem forks whenever its early
@@ -97,7 +107,9 @@ EAGER_PAPER_THETA = 2.0
 # M is reduced from EAGer's 32 to fit a 24 GB card: a single problem is never evicted, so
 # M rows of prompt + 16,384 tokens must fit under the sweep's cached-token cap.
 EAGER_M = 4
-MAX_CONFIGS = 4
+MAX_CONFIGS = 4  # per method, pass 1
+PASS2_TOTAL_CAP = 3  # max_total_branches of the capped pass-2 configuration
+MAX_PASS2_CONFIGS = 2
 
 
 def uncertain(stability: int, conf: float | None, k: int, lambda_low: float) -> bool:
@@ -265,14 +277,33 @@ def build_grid(
     eager.append(
         (f"eager_th{EAGER_PAPER_THETA}", EagerParams(EAGER_PAPER_THETA, max_sequences=EAGER_M))
     )
+    sparse = {
+        "tau_h": tau["q90"],
+        "lambda_low": LAMBDA_LOW,
+        "prune_s": prune_s,
+        "root_cooldown": ROOT_COOLDOWN,
+    }
+    pass2 = [
+        ("bob_tq90_l0.9_prune", BranchParams(**sparse)),
+        (
+            f"bob_tq90_l0.9_prune_cap{PASS2_TOTAL_CAP}",
+            BranchParams(**sparse, max_total_branches=PASS2_TOTAL_CAP),
+        ),
+    ]
     if len(bob) > MAX_CONFIGS or len(eager) > MAX_CONFIGS:
         raise ValueError(f"row 6a allows at most {MAX_CONFIGS} configurations per method")
-    for _, b in bob:
+    if len(pass2) > MAX_PASS2_CONFIGS:
+        raise ValueError(f"pass 2 allows at most {MAX_PASS2_CONFIGS} configurations")
+    for _, b in bob + pass2:
         if b.lambda_low > BRAKE_PICK.lambda_c:
             raise ValueError("need lambda_low <= lambda_c")
     configs = [{"name": n, "method": "bob", "branch": asdict(b), "eager": None} for n, b in bob]
     configs += [
         {"name": n, "method": "eager", "branch": None, "eager": asdict(e)} for n, e in eager
+    ]
+    configs += [
+        {"name": n, "method": "bob", "branch": asdict(b), "eager": None, "pass": 2}
+        for n, b in pass2
     ]
     return {
         "brake": asdict(BRAKE_PICK),

@@ -1,7 +1,10 @@
 """Row 6a online branch sweep (spec D row 6a, P3, P5), sharded and resumable.
 
-    slurm/submit.sh --array=0-15%5 --job-name=bob-row6a -- \\
+    slurm/submit.sh --array=0-19%5 --job-name=bob-row6a -- \\
         python -m bob.orchestration.branch_sweep
+
+Pass 1 is tasks 0-15 (8 configurations), pass 2 tasks 16-19 (2 configurations appended to
+the grid, see `bob.analysis.branch_grid`). `--list` prints the mapping.
 
 Runs every configuration of the label-free grid (`bob.analysis.branch_grid`, read from the
 pilot's `analysis/branch_grid.json`) on the 40 pilot level 4-5 problems of the
