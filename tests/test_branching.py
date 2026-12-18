@@ -3,6 +3,7 @@ confidence, weighted vote, detector and detokenizer clones."""
 
 import math
 import random
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -84,6 +85,16 @@ def test_uncertainty_arms_and_child_count():
     assert act(t=tree(since=2)).action is Action.BRANCH
     assert act(t=tree(active=2, total=2)).n == 1  # bounded by B_max
     assert act(t=tree(active=1, total=5)).n == 1  # bounded by max total
+
+
+def test_entropy_only_gate_drops_only_the_probe_condition():
+    ent = replace(BRANCH, probe_gate=False)
+    stable = state(stability=2, conf=0.95)  # stable, confident enough, not braked
+    assert act(s=stable).action is Action.CONTINUE
+    assert act(s=stable, branch=ent).action is Action.BRANCH
+    assert act(s=state(stability=2, conf=0.995), branch=ent).action is Action.BRAKE
+    assert act(s=state(stability=2, conf=0.95, h=0.5), branch=ent).action is Action.CONTINUE
+    assert act(s=stable, t=tree(since=1), branch=ent).action is Action.CONTINUE
 
 
 def test_brake_wins_and_brake_only_unchanged():

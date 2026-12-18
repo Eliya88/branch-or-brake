@@ -22,6 +22,8 @@ Branch rule (B.4), checked only when the brake does not fire, at a freshly probe
     segment entropy statistic >= tau_H  AND  (k < K  OR  confidence < lambda_low)
     AND active branches < B_max  AND  total branches < max_total_branches
     AND remaining budget >= R_min  AND  cooldown elapsed
+With `probe_gate=False` (row 10 ablation, entropy-only gate) the probe condition
+`(k < K  OR  confidence < lambda_low)` is dropped and every other gate stays.
 The remaining budget is the smaller of what the problem cap and the branch's own cap leave.
 The cooldown counts probed checkpoints on the branch since it last forked or was created.
 A root branch that never forked has no cooldown, unless `root_cooldown` is set: then the
@@ -87,6 +89,8 @@ class BranchParams:
     prune_window: int = 512  # sliding window of the group confidence (tokens)
     # group_conf (whole sequence), own_group_conf (own tokens only), probe_conf (ablation), uniform
     vote_weight: str = "group_conf"
+    # False: drop the probe condition (k < K or conf < lambda_low), the row 10 ablation
+    probe_gate: bool = True
 
     def __post_init__(self) -> None:
         if self.entropy_stat not in ENTROPY_STATS:
@@ -282,7 +286,7 @@ def _branch(
         return None
     conf = state.probe.conf if state.probe is not None else None
     uncertain = state.stability < params.stability_k or conf is None or conf < branch.lambda_low
-    if not uncertain:
+    if branch.probe_gate and not uncertain:
         return None
     if tree.active >= branch.b_max or tree.total >= branch.max_total_branches:
         return None

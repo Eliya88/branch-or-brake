@@ -63,11 +63,16 @@ RESULTS = "results.jsonl"
 CACHED_TOKEN_CAP = 72_000
 PROBE_TOKEN_CAP = 12_000
 ARRAY_KEYS = ("gen_ids", "entropy", "conf")
-FROZEN_METHODS = ("bob", "eager", "brake")
+# bob_entropy is the row 10 ablation (P7): Branch-or-Brake with the entropy-only branch gate.
+FROZEN_METHODS = ("bob", "eager", "brake", "bob_entropy")
 
 
 def frozen_entry(method: str, dataset: str) -> dict[str, Any]:
-    """The FREEZE-1 configuration of `method` for `dataset`, as a grid-style entry."""
+    """The FREEZE-1 configuration of `method` for `dataset`, as a grid-style entry.
+
+    `bob_entropy` is the frozen Branch-or-Brake with `probe_gate=False` (row 10). The frozen
+    entries leave `probe_gate` out (its default, True), so they stay identical to the ones
+    the seed 1 runs recorded."""
     from bob.analysis.branch_grid import (
         BRANCH_PICK,
         BRANCH_PICK_AIME,
@@ -77,8 +82,13 @@ def frozen_entry(method: str, dataset: str) -> dict[str, Any]:
 
     aime = dataset == "aime"
     entry: dict[str, Any] = {"name": method, "method": method, "branch": None, "eager": None}
-    if method == "bob":
-        entry["branch"] = asdict(BRANCH_PICK_AIME if aime else BRANCH_PICK)
+    if method in ("bob", "bob_entropy"):
+        branch = asdict(BRANCH_PICK_AIME if aime else BRANCH_PICK)
+        branch.pop("probe_gate")
+        if method == "bob_entropy":
+            entry["method"] = "bob"
+            branch["probe_gate"] = False
+        entry["branch"] = branch
     elif method == "eager":
         entry["eager"] = asdict(EAGER_PICK_AIME if aime else EAGER_PICK)
     elif method != "brake":

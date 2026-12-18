@@ -409,11 +409,16 @@ def test_frozen_entries():
     assert aime.dataset.name == "aime" and aime.sampling.seeds == (1,)
     assert aime.sampling.max_new_tokens == 32_768 and aime.sampling.n_samples == 1
     b = frozen_entry("bob", "aime")
-    assert b["branch"] == asdict(BRANCH_PICK_AIME) and max_rows_per_problem(b) == 2
+    frozen_branch = {k: v for k, v in asdict(BRANCH_PICK_AIME).items() if k != "probe_gate"}
+    assert b["branch"] == frozen_branch and max_rows_per_problem(b) == 2
     e = frozen_entry("eager", "aime")
     assert max_rows_per_problem(e) == 2 and e["eager"]["max_sequences"] == 3
     assert frozen_entry("eager", "math500")["eager"] == asdict(EAGER_PICK)
     assert max_rows_per_problem(frozen_entry("bob", "math500")) == 3
+    assert "probe_gate" not in frozen_entry("bob", "aime")["branch"]
+    ent = frozen_entry("bob_entropy", "aime")
+    assert ent["name"] == "bob_entropy" and ent["method"] == "bob"
+    assert ent["branch"] == {**b["branch"], "probe_gate": False}
     assert max_rows_per_problem(frozen_entry("brake", "aime")) == 1
     for m in ("bob", "eager", "brake"):
         check_memory(frozen_entry(m, "aime"), 400, 32_768, 60, CACHED_TOKEN_CAP, slack=512)
