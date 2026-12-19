@@ -53,8 +53,9 @@ COT_LOGS = {"aime": "p2-aime-gen", "math500": "p2-math500-gen"}
 N_RESAMPLES = 10_000
 H1_TOKEN_CUT = 0.25  # >= 25% fewer generated tokens than CoT
 H1_ACC_LOW = -0.02  # CI lower bound of the accuracy difference >= -2 pp
-# (first, second): the first method's accuracy minus the second's.
-PAIRS = (("bob", "brake"), ("bob", "eager"), ("eager", "brake"))
+# (first, second): the first method's accuracy minus the second's. bob-bob_entropy is the
+# row 10 gate ablation (does the probe condition in the branch rule earn its place).
+PAIRS = (("bob", "brake"), ("bob", "eager"), ("eager", "brake"), ("bob", "bob_entropy"))
 KEY = ("problem_id", "seed", "sample_idx")
 
 

@@ -120,6 +120,19 @@ def test_compare_pairs_present_methods_only():
     assert out["all"]["pairs"]["bob-brake"]["d_accuracy"] == 0
 
 
+def test_compare_bob_vs_entropy_gate():
+    ids = ["a", "b"]
+    cot = _table([0.5, 0.5], [1000, 1000], ids)
+    tables = {
+        "bob": _table([1.0, 1.0], [600, 600], ids),
+        "bob_entropy": _table([1.0, 0.0], [900, 900], ids),
+    }
+    pairs = compare(tables, cot, {"all": set(ids)}, n_resamples=200)["all"]["pairs"]
+    assert set(pairs) == {"bob-bob_entropy"}
+    assert pairs["bob-bob_entropy"]["d_accuracy"] == pytest.approx(0.5)
+    assert pairs["bob-bob_entropy"]["d_tokens_rel"] == pytest.approx(600 / 900 - 1)
+
+
 def test_cot_logs_match_benchmarks():
     for dataset, run_id in COT_LOGS.items():
         cfg = load_registry_entry(run_id)
