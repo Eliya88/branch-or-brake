@@ -10,6 +10,9 @@
 #
 #   slurm/submit.sh --cpu --job-name=bob-calib -- python -m bob.analysis.calibrate
 #
+# GPU jobs request CPU memory per GPU (BOB_MEM_PER_GPU, default 24G, the cluster's
+# per-GPU limit). The highest peak seen was 19.8 GiB, on a node's first model load.
+#
 # Options before `--` go to sbatch and override site.env (e.g. --time, --array, --job-name).
 # `--cpu` (first option) submits a CPU-only job: no GPU, partition BOB_CPU_PARTITION
 # (default cpu), BOB_CPU_CPUS cores (default 8), BOB_CPU_MEM (default 32G) and
@@ -63,7 +66,7 @@ else
         "--partition=${BOB_PARTITION}"
         "--gres=${BOB_GRES}"
         "--cpus-per-task=${BOB_CPUS}"
-        "--mem=${BOB_MEM}"
+        "--mem-per-gpu=${BOB_MEM_PER_GPU:-24G}"
         "--time=${BOB_TIME}"
     )
 fi
