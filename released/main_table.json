@@ -262,6 +262,26 @@
       ]
     },
     {
+      "benchmark": "math500",
+      "source": "online",
+      "method": "bob_noprune",
+      "name": "Ablation: no pruning, uniform vote, levels 4-5 only",
+      "samples": "1 seed",
+      "n_problems": 262,
+      "accuracy": 0.8969465648854962,
+      "tokens": 5402.698473282443,
+      "d_accuracy": 0.01288167938931295,
+      "d_accuracy_ci95": [
+        -0.013358778625954248,
+        0.03912213740458015
+      ],
+      "d_tokens_rel": 0.11764740135927121,
+      "d_tokens_rel_ci95": [
+        -0.028402997045813238,
+        0.2573537051420775
+      ]
+    },
+    {
       "benchmark": "aime",
       "source": "replay",
       "method": "cot",
@@ -539,6 +559,26 @@
       "d_tokens_rel_ci95": [
         0.151487952615713,
         0.5673307912070085
+      ]
+    },
+    {
+      "benchmark": "aime",
+      "source": "online",
+      "method": "bob_noprune",
+      "name": "Ablation: no pruning, uniform vote",
+      "samples": "1 seed",
+      "n_problems": 60,
+      "accuracy": 0.45,
+      "tokens": 27281.983333333334,
+      "d_accuracy": -0.005208333333333315,
+      "d_accuracy_ci95": [
+        -0.09791666666666665,
+        0.0864583333333333
+      ],
+      "d_tokens_rel": 0.9220764619479087,
+      "d_tokens_rel_ci95": [
+        0.6837160355372975,
+        1.1410490401498259
       ]
     }
   ],
