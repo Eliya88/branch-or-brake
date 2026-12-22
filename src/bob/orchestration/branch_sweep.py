@@ -11,8 +11,8 @@ Test runs after FREEZE-1 (P5, P6) use the same driver with the frozen configurat
     slurm/submit.sh --array=0-5%5 --job-name=bob-p5 -- \\
         python -m bob.orchestration.branch_sweep --run-id p5-aime-s1 --method bob
 
-`--method` is bob (Branch-or-Brake), eager (EAGer-style) or brake (brake-only ours, row 7b),
-and array task t is shard t. AIME runs take the AIME shape (`BRANCH_PICK_AIME`,
+`--method` is bob (Branch-or-Brake), eager (EAGer-style), brake (brake-only ours, row 7b) or
+an ablation of bob: bob_entropy (row 10) or bob_noprune (row 11). Array task t is shard t. AIME runs take the AIME shape (`BRANCH_PICK_AIME`,
 `EAGER_PICK_AIME`), every other dataset the MATH-500 picks.
 
 Runs every configuration of the label-free grid (`bob.analysis.branch_grid`, read from the
@@ -64,13 +64,16 @@ CACHED_TOKEN_CAP = 72_000
 PROBE_TOKEN_CAP = 12_000
 ARRAY_KEYS = ("gen_ids", "entropy", "conf")
 # bob_entropy is the row 10 ablation (P7): Branch-or-Brake with the entropy-only branch gate.
-FROZEN_METHODS = ("bob", "eager", "brake", "bob_entropy")
+# bob_noprune is the row 11 ablation: no pruning, and every branch votes with weight 1.
+FROZEN_METHODS = ("bob", "eager", "brake", "bob_entropy", "bob_noprune")
 
 
 def frozen_entry(method: str, dataset: str) -> dict[str, Any]:
     """The FREEZE-1 configuration of `method` for `dataset`, as a grid-style entry.
 
-    `bob_entropy` is the frozen Branch-or-Brake with `probe_gate=False` (row 10). The frozen
+    `bob_entropy` is the frozen Branch-or-Brake with `probe_gate=False` (row 10).
+    `bob_noprune` is the frozen Branch-or-Brake with pruning off and a uniform vote (row 11),
+    where a tie goes to the answer of the lowest branch id, as in every vote. The frozen
     entries leave `probe_gate` out (its default, True), so they stay identical to the ones
     the seed 1 runs recorded."""
     from bob.analysis.branch_grid import (
@@ -82,12 +85,16 @@ def frozen_entry(method: str, dataset: str) -> dict[str, Any]:
 
     aime = dataset == "aime"
     entry: dict[str, Any] = {"name": method, "method": method, "branch": None, "eager": None}
-    if method in ("bob", "bob_entropy"):
+    if method in ("bob", "bob_entropy", "bob_noprune"):
         branch = asdict(BRANCH_PICK_AIME if aime else BRANCH_PICK)
         branch.pop("probe_gate")
         if method == "bob_entropy":
             entry["method"] = "bob"
             branch["probe_gate"] = False
+        elif method == "bob_noprune":
+            entry["method"] = "bob"
+            branch["prune_s"] = None
+            branch["vote_weight"] = "uniform"
         entry["branch"] = branch
     elif method == "eager":
         entry["eager"] = asdict(EAGER_PICK_AIME if aime else EAGER_PICK)

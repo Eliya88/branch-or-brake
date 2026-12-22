@@ -55,7 +55,15 @@ H1_TOKEN_CUT = 0.25  # >= 25% fewer generated tokens than CoT
 H1_ACC_LOW = -0.02  # CI lower bound of the accuracy difference >= -2 pp
 # (first, second): the first method's accuracy minus the second's. bob-bob_entropy is the
 # row 10 gate ablation (does the probe condition in the branch rule earn its place).
-PAIRS = (("bob", "brake"), ("bob", "eager"), ("eager", "brake"), ("bob", "bob_entropy"))
+# bob-bob_noprune is row 11 (do pruning and the weighted vote earn theirs). It changes both at
+# once: `accuracy_group_conf_vote` of bob_noprune gives the weighted vote on unpruned branches.
+PAIRS = (
+    ("bob", "brake"),
+    ("bob", "eager"),
+    ("eager", "brake"),
+    ("bob", "bob_entropy"),
+    ("bob", "bob_noprune"),
+)
 KEY = ("problem_id", "seed", "sample_idx")
 
 

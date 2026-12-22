@@ -309,6 +309,7 @@ def test_summarize_config():
     assert s["n_problem_cap_stops"] == 1 and s["max_over_problem_cap"] == 0
     assert s["n_multi_ballot"] == 0 and s["same_group_conf_rate"] is None
     assert s["accuracy_own_group_conf_vote"] == 1.0
+    assert s["accuracy_group_conf_vote"] == 1.0
     assert s["complete"] and s["accuracy"] == pytest.approx(4 / 6)
     assert s["branched_rate"] == pytest.approx(4 / 6)
     assert s["mean_total_processed"] == pytest.approx(3510)
@@ -402,8 +403,12 @@ def test_freeze1_aime_rule_fits_memory():
 
 
 def test_frozen_entries():
-    from bob.analysis.branch_grid import BRANCH_PICK_AIME, EAGER_PICK
-    from bob.orchestration.branch_sweep import frozen_entry, max_rows_per_problem
+    from bob.analysis.branch_grid import BRANCH_PICK_AIME, EAGER_PICK, load_config
+    from bob.orchestration.branch_sweep import (
+        FROZEN_METHODS,
+        frozen_entry,
+        max_rows_per_problem,
+    )
 
     aime = load_registry_entry("p5-aime-s1")
     assert aime.dataset.name == "aime" and aime.sampling.seeds == (1,)
@@ -419,8 +424,18 @@ def test_frozen_entries():
     ent = frozen_entry("bob_entropy", "aime")
     assert ent["name"] == "bob_entropy" and ent["method"] == "bob"
     assert ent["branch"] == {**b["branch"], "probe_gate": False}
+    for dataset in ("aime", "math500"):
+        base = frozen_entry("bob", dataset)["branch"]
+        nop = frozen_entry("bob_noprune", dataset)
+        assert nop["name"] == "bob_noprune" and nop["method"] == "bob"
+        assert nop["branch"] == {**base, "prune_s": None, "vote_weight": "uniform"}
+        assert base["prune_s"] is not None and base["vote_weight"] == "group_conf"
+        params, eager = load_config(nop)
+        assert params.prune_s is None and params.vote_weight == "uniform" and params.probe_gate
+        assert eager is None
     assert max_rows_per_problem(frozen_entry("brake", "aime")) == 1
-    for m in ("bob", "eager", "brake"):
+    for m in FROZEN_METHODS:
         check_memory(frozen_entry(m, "aime"), 400, 32_768, 60, CACHED_TOKEN_CAP, slack=512)
+        check_memory(frozen_entry(m, "math500"), 800, 16_384, 60, CACHED_TOKEN_CAP, slack=512)
     with pytest.raises(ValueError):
         frozen_entry("dynasor", "aime")

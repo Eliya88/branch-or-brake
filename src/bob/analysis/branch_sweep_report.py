@@ -108,6 +108,9 @@ def summarize_config(rows: Sequence[dict[str, Any]], n_expected: int, cap: int) 
         "max_over_problem_cap": max(0, int(df.total_generated.max()) - cap),
         "n_multi_ballot": len(multi),
         "same_group_conf_rate": float(np.mean(multi)) if multi else None,
+        # Equals `accuracy` for runs that voted by group_conf. For bob_noprune (uniform vote)
+        # it shows what the frozen vote would give on the same unpruned branches.
+        "accuracy_group_conf_vote": float(np.mean([revote(r, "group_conf") for r in rows])),
         "accuracy_own_group_conf_vote": float(np.mean([revote(r, "own_group_conf") for r in rows])),
     }
 
