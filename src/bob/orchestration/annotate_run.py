@@ -243,6 +243,7 @@ def _annotate(args, cfg, templates, todo, out: Path, started: float) -> int:
     import torch
     from transformers import AutoTokenizer
 
+    from bob.data.prompts import stop_token_ids
     from bob.runtime.hf import Runtime
     from bob.signals.annotate import CANDIDATE_LAYERS, Annotator, AnnotatorConfig
 
@@ -264,7 +265,7 @@ def _annotate(args, cfg, templates, todo, out: Path, started: float) -> int:
         grid=args.grid,
         cached_token_cap=args.cached_token_cap,
     )
-    annotator = Annotator(rt, tok, [tok.eos_token_id], acfg)
+    annotator = Annotator(rt, tok, stop_token_ids(tok), acfg)
     done = 0
     for i, rec in enumerate(todo):
         if args.stop_after_s is not None and time.time() - started > args.stop_after_s:

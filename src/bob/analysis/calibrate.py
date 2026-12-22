@@ -132,15 +132,16 @@ class Trace:
 def trace_from_annotation(
     data: dict[str, Any],
     arrays: dict[str, np.ndarray],
-    center: np.ndarray,
+    center: np.ndarray | None,
     layer: int,
     labels: dict[tuple[int, str], bool],
     correct: bool | None,
 ) -> Trace:
     """Light replay records with mean-centered drift at `layer` as the record's drift.
-    `labels` are this trace's, keyed by (position, template)."""
+    `labels` are this trace's, keyed by (position, template). Without a `center` the drift is
+    left out (None)."""
     meta = data["meta"]
-    cdrift = centered_drift(data, arrays, center)[layer]
+    cdrift = {} if center is None else centered_drift(data, arrays, center)[layer]
     records = []
     for c in data["checkpoints"]:
         d = cdrift.get(c["position"]) if c["is_detector"] else None
@@ -473,13 +474,16 @@ def _table(report: dict[str, Any]) -> str:
 
 
 def load_traces(
-    root: Path, center_path: Path, layer: int, annot: str = "annot", workers: int = 4
+    root: Path, center_path: Path | None, layer: int, annot: str = "annot", workers: int = 4
 ) -> list[Trace]:
-    """Annotated traces of a P-Gen run, with labels, own grades and centered drift."""
-    with np.load(center_path) as z:
-        center, layers = z["center"], [int(x) for x in z["layers"]]
-    if layer not in layers:
-        raise SystemExit(f"layer {layer} not in the center's layers {layers}")
+    """Annotated traces of a P-Gen run, with labels, own grades and centered drift
+    (no drift without a `center_path`)."""
+    center = None
+    if center_path is not None:
+        with np.load(center_path) as z:
+            center, layers = z["center"], [int(x) for x in z["layers"]]
+        if layer not in layers:
+            raise SystemExit(f"layer {layer} not in the center's layers {layers}")
     paths = annotation_files(root / annot)
     labels = _labels_by_trace(root / "labels/probe_labels.jsonl")
     correct = {

@@ -1,0 +1,26 @@
+# Row 13: MATH-500 log of a second model, Qwen3-8B in thinking mode, vanilla CoT in vLLM.
+# A transfer test of the FREEZE-1 brake: every threshold stays the R1-Distill pilot's.
+# 2 samples per problem (GPU cost, p2-math500-gen has 4 annotated), then p2_audit and p4_replay.
+# Sampling follows the Qwen3-8B model card (thinking mode). Same 16k cap as p2-math500-gen.
+run_id: p6-qwen3-math500-gen
+spec_row: "13"
+method: cot
+backend: vllm
+model:
+  id: Qwen/Qwen3-8B
+  revision: b968826d9c46dd6066d109eabc6255188de91218
+  dtype: bfloat16
+  attn_impl: sdpa
+dataset:
+  name: math500
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 20
+  min_p: 0.0
+  max_new_tokens: 16384
+  n_samples: 2
+  seeds: [0]
+prompt_template_id: qwen3-math-v1
+shards: 8
+notes: KV is 144 KiB per token, 2.6x R1-Distill's. Annotate with --samples-per-problem 2 --cached-token-cap 32000.

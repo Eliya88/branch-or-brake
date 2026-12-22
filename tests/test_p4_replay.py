@@ -56,6 +56,17 @@ def test_frozen_configs_skip_unannotated_wording():
     assert len(frozen_configs(cal, templates=("deer", "dynasor"))[0]) == 4
 
 
+def test_frozen_configs_skip_drift_on_another_model():
+    cal = _calibration()
+    p = BrakeParams(stability_k=2, lambda_c=0.998, use_drift=True, reads_think_close=True)
+    entry = {"select": "detector", "candidate": False, "note": ""}
+    cal["configs"].append({"method": "ours", "name": "drift", "params": asdict(p), **entry})
+    assert len(frozen_configs(cal)[0]) == 4
+    configs, _, skipped = frozen_configs(cal, drift=False)
+    assert skipped == ["ours/drift"]
+    assert [c.name for c in configs] == [c["name"] for c in cal["configs"][:3]]
+
+
 def test_frozen_configs_missing_name_raises():
     cal = _calibration()
     cal["chosen"]["eat"]["config"] = "nope"

@@ -9,7 +9,9 @@ pilot parameters, so the test logs give each method's full operating curve for t
 comparison (H3), and the FREEZE-1 configuration of each method is marked `frozen`: ours is
 `det+tc_K2_l0.998_g128` (the override in the note), DEER, Dynasor and EAT are the pilot
 rule's picks. The drift diagnostic keeps its pilot threshold, and drift is centered with the
-pilot mean hidden state, as in FREEZE-1.
+pilot mean hidden state, as in FREEZE-1. On another model's log (row 13, Qwen3-8B) the pilot
+center does not apply, so drift configurations are skipped. All other thresholds stay the
+pilot's, which makes that replay a transfer test.
 
 Replays use the annotated traces (4 per MATH-500 problem, 8 per AIME problem) and score them
 as in calibration (`calibrate.summarize`, CoT replayed on the same traces as the reference).
@@ -62,15 +64,18 @@ TEST_TEMPLATES = ("deer",)
 
 
 def frozen_configs(
-    calibration: dict[str, Any], templates: Sequence[str] = TEST_TEMPLATES
+    calibration: dict[str, Any], templates: Sequence[str] = TEST_TEMPLATES, drift: bool = True
 ) -> tuple[list[Config], dict[str, str], list[str]]:
     """Every pilot configuration with its pilot parameters, the frozen name per method, and the
-    configurations skipped because their probe wording is not annotated on the test logs."""
+    configurations skipped because their probe wording is not annotated on the test logs, or
+    because they read drift and `drift` is False."""
     configs, skipped = [], []
     for r in calibration["configs"]:
         cls = EatParams if r["method"] == "eat" else BrakeParams
         params = cls(**r["params"])
-        if getattr(params, "template_id", None) not in (None, *templates):
+        if getattr(params, "template_id", None) not in (None, *templates) or (
+            not drift and getattr(params, "use_drift", False)
+        ):
             skipped.append(f"{r['method']}/{r['name']}")
             continue
         configs.append(
@@ -174,11 +179,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     pilot = run_root(load_registry_entry(PILOT_RUN), args.tag) / "analysis"
     cal_path = pilot / "calibration.json"
     calibration = json.loads(cal_path.read_text(encoding="utf-8"))
-    configs, frozen, skipped = frozen_configs(calibration)
+    pilot_model = load_registry_entry(PILOT_RUN).model.id
+    same_model = cfg.model.id == pilot_model
+    configs, frozen, skipped = frozen_configs(calibration, drift=same_model)
     max_new = cfg.sampling.max_new_tokens
     cap = 2 * max_new
 
-    traces = load_traces(root, pilot / "center.npz", args.layer, args.annot, args.workers)
+    traces = load_traces(
+        root, pilot / "center.npz" if same_model else None, args.layer, args.annot, args.workers
+    )
     cot_rows = run_config(traces, None, max_new)
     per_cfg = run_configs(traces, configs, max_new, args.workers)
     cot_pp = per_problem(cot_rows)
@@ -219,6 +228,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     report = {
         "run_id": cfg.run_id,
+        "model": cfg.model.id,
+        "annot": args.annot,
         "dataset": cfg.dataset.name,
         "n_traces": len(traces),
         "n_problems": int(cot_pp.shape[0]),
@@ -241,7 +252,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "majority_at_n": majority,
         "configs": results,
     }
-    out = root / "analysis"
+    out = root / ("analysis" if args.annot == "annot" else f"analysis-{args.annot}")
     out.mkdir(parents=True, exist_ok=True)
     runinfo.write_json(out / "p4_replay.json", report)
     pd.concat(frames, ignore_index=True).to_parquet(out / "p4_replay_traces.parquet", index=False)
