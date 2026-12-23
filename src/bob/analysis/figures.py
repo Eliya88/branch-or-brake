@@ -30,7 +30,7 @@ from bob.orchestration.registry import load_registry_entry
 
 GEN_RUNS = {"math500": "p2-math500-gen", "aime": "p2-aime-gen"}
 H2_RUN = "p5-aime-s1"  # holds the pooled report over all five P5 runs
-TITLES = {"math500": "MATH-500", "aime": "AIME 2024–25"}
+TITLES = {"math500": "MATH-500", "aime": "AIME 2024-25"}
 LADDER = (
     ("ladder/k2", "2 agreeing probes"),
     ("ladder/k3", "3 agreeing probes"),
