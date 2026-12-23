@@ -3,7 +3,7 @@
     python -m bob.analysis.figures [--only pareto levels] [--out runs/figures]
 
 * `overthinking`: share of CoT tokens generated after the answer was already there.
-* `pareto`: accuracy and token change against CoT, every frozen method, per benchmark.
+* `pareto`: accuracy and token change against CoT, one row per method, per benchmark.
 * `ladder`: the brake's gate ladder (D2): premature stops and net token saving per rung.
 * `levels`: the frozen brake by MATH level, with the baselines' accuracy change.
 * `online`: online branching methods against the online brake-only run (H2 view).
@@ -41,19 +41,9 @@ REPLAYED = (("ours", "Brake (ours)"), ("deer", "DEER"), ("dynasor", "Dynasor"), 
 MATH_LEVELS = ("L1", "L2", "L3", "L4", "L5")
 
 # Reference palette, light surface. In the method charts blue is our brake, orange is
-# Branch-or-Brake, and baselines are gray, told apart by marker and label.
+# Branch-or-Brake, and baselines are gray, told apart by their labels.
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
 INK, MUTED, GRID, BASE = "#191919", "#666666", "#e6e6e6", "#8a8a8a"
-MARKERS = {
-    "ours": "o",
-    "brake": "o",
-    "bob": "o",
-    "eager": "X",
-    "deer": "s",
-    "dynasor": "^",
-    "eat": "D",
-    "maj2": "P",
-}
 
 
 def load(run_id: str, name: str, tag: str) -> dict[str, Any]:
@@ -87,24 +77,22 @@ def frozen_configs(p4: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def pareto_rows(p4: dict[str, Any], h2: dict[str, Any], benchmark: str) -> list[dict[str, Any]]:
-    """Every point of one Pareto panel, with its own CoT reference."""
+    """The methods of one benchmark in row order, each with its own CoT reference.
+
+    The online brake is left out: on MATH-500 it covers only levels 4-5, and the replayed brake
+    already stands for the method.
+    """
     frozen = frozen_configs(p4)
     rows = [
-        {"key": m, "label": label, "online": False, **delta(frozen[m]["vs_cot"]["all"])}
-        for m, label in REPLAYED
+        {"key": m, "label": label, **delta(frozen[m]["vs_cot"]["all"])} for m, label in REPLAYED
     ]
-    n2 = p4["majority_at_n"]["2"]["vs_cot_all_samples"]["all"]
-    rows.append({"key": "maj2", "label": "Majority@2", "online": False, **delta(n2)})
     test = h2["tests"][benchmark]["vs_cot"]
-    n = h2["n_problems"][benchmark]
-    for m, label in (
-        ("brake", "Brake, online"),
-        ("bob", "Branch-or-Brake"),
-        ("eager", "EAGer-style"),
-    ):
-        # The online brake covers only levels 4-5 of MATH-500, which is not this panel's set.
-        if test[m]["n_problems"] == n:
-            rows.append({"key": m, "label": label, "online": True, **delta(test[m])})
+    for m, label in (("bob", "Branch-or-Brake (ours)"), ("eager", "EAGer-style")):
+        if test[m]["n_problems"] != h2["n_problems"][benchmark]:
+            raise ValueError(f"{m} does not cover all of {benchmark}")
+        rows.append({"key": m, "label": label, **delta(test[m])})
+    n2 = p4["majority_at_n"]["2"]["vs_cot_all_samples"]["all"]
+    rows.append({"key": "maj2", "label": "Majority@2", **delta(n2)})
     return rows
 
 
@@ -180,8 +168,10 @@ def _plt():
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
+            # Narrower than the default DejaVu Sans, so 9 pt looks smaller next to the text.
+            "font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"],
             "font.size": 9,  # the smallest size AAAI allows, figures are drawn at print size
-            "axes.titlesize": 9.5,
+            "axes.titlesize": 9,
             "axes.titleweight": "bold",
             "axes.titlelocation": "left",
             "axes.labelcolor": MUTED,
@@ -217,86 +207,38 @@ def draw_pareto(data: dict[str, list[dict[str, Any]]]):
     plt = _plt()
     from matplotlib.ticker import MaxNLocator
 
-    # Label offsets in points, set by hand after looking at the render.
-    place = {
-        "math500": {
-            "ours": (-7, -3, "right"),
-            "deer": (-7, -3, "right"),
-            "dynasor": (-11, -38, "center"),
-            "eat": (7, -3, "left"),
-            "maj2": (0, 13, "center"),
-            "bob": (-8, -3, "right"),
-            "eager": (8, -13, "left"),
-        },
-        "aime": {
-            "ours": (7, -4, "left"),
-            "deer": (-7, -3, "right"),
-            "dynasor": (7, -3, "left"),
-            "eat": (-7, -3, "right"),
-            "maj2": (0, 13, "center"),
-            "brake": (7, 2, "left"),
-            "bob": (-8, -17, "center"),
-            "eager": (-8, 12, "center"),
-        },
-    }
-    # No free space next to this point, so a thin line joins it to its label.
-    leader = {("math500", "dynasor")}
-    left_room = {"math500": 0.42, "aime": 0.18}  # for the labels left of the points
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.1), layout="constrained")
-    for ax, (b, rows) in zip(axes, data.items(), strict=True):
-        for r in rows:
-            color = {"ours": BLUE, "brake": BLUE, "bob": ORANGE}.get(r["key"], BASE)
-            ax.vlines(r["tok"], r["acc_lo"], r["acc_hi"], color=color, lw=1, alpha=0.45, zorder=2)
-            ax.plot(
-                r["tok"],
-                r["acc"],
-                MARKERS[r["key"]],
-                ms=7,
-                mfc="white" if r["online"] else color,
-                mec=color if r["online"] else "white",
-                mew=1.6 if r["online"] else 1,
-                zorder=3,
-            )
-            dx, dy, ha = place[b][r["key"]]
-            ax.annotate(
-                r["label"],
-                (r["tok"], r["acc"]),
-                (dx, dy),
+    fig, axes = plt.subplots(1, 4, figsize=(7.0, 2.4), sharey=True, layout="constrained")
+    gap = 0.5  # between the stopping rules and the methods that spend extra compute
+    for i, (b, rows) in enumerate(data.items()):
+        acc, tok = axes[2 * i], axes[2 * i + 1]
+        ys = [k + gap * (k >= len(REPLAYED)) for k in range(len(rows))]
+        for y, r in zip(ys, rows, strict=True):
+            color = {"ours": BLUE, "bob": ORANGE}.get(r["key"], BASE)
+            acc.hlines(y, r["acc_lo"], r["acc_hi"], color=color, lw=1.6)
+            acc.plot(r["acc"], y, "o", ms=5.5, color=color, mew=0)
+            tok.barh(y, r["tok"], height=0.55, color=color)
+            right = r["tok"] > 0
+            tok.annotate(
+                _signed(r["tok"]),
+                (r["tok"], y),
+                (3 if right else -3, 0),
                 textcoords="offset points",
-                ha=ha,
-                zorder=4,
-                bbox={"fc": "white", "ec": "none", "pad": 0.4, "alpha": 0.8},
-                arrowprops={
-                    "arrowstyle": "-",
-                    "color": MUTED,
-                    "lw": 0.7,
-                    "shrinkA": 0,
-                    "shrinkB": 4,
-                }
-                if (b, r["key"]) in leader
-                else None,
+                ha="left" if right else "right",
+                va="center",
             )
-        _zero(ax, "x")
-        _zero(ax, "y")
-        ax.grid(True)
-        ax.xaxis.set_major_formatter(_signed)
-        ax.yaxis.set_major_formatter(_signed)
-        # Whole steps only, because the labels are rounded.
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 5, 10], integer=True))
-        ax.yaxis.set_major_locator(MaxNLocator(nbins=6, steps=[1, 2, 5, 10], integer=True))
-        ax.set_title(TITLES[b])
-        ax.set_xlabel("Change in generated tokens vs CoT (%)")
-        lo, hi = ax.get_xlim()
-        ax.set_xlim(lo - left_room[b] * (hi - lo), hi + 0.12 * (hi - lo))
-        lo, hi = ax.get_ylim()
-        ax.set_ylim(lo - 0.1 * (hi - lo), hi)
-    axes[0].set_ylabel("Change in accuracy vs CoT (pp)")
-    dot = {"marker": "o", "ls": "", "ms": 6, "color": MUTED}
-    handles = [
-        plt.Line2D([], [], label="Replayed on CoT logs", mec="white", **dot),
-        plt.Line2D([], [], label="Online run", mfc="white", mew=1.6, **dot),
-    ]
-    fig.legend(handles=handles, loc="outside upper right", ncols=2)
+        for ax in (acc, tok):
+            _zero(ax, "x")
+            ax.spines["left"].set_visible(False)
+        acc.grid(True, axis="x")
+        acc.xaxis.set_major_formatter(_signed)
+        acc.xaxis.set_major_locator(MaxNLocator(nbins=4, steps=[1, 2, 5, 10], integer=True))
+        tok.set_xlim(-90, 160)
+        tok.set_xticks([0], ["0"])  # every bar carries its value
+        acc.set_title(TITLES[b])
+        acc.set_xlabel("Accuracy vs CoT (pp)")
+        tok.set_xlabel("Tokens vs CoT (%)")
+    axes[0].set_yticks(ys, [r["label"] for r in rows], color=INK)
+    axes[0].set_ylim(ys[-1] + 0.6, -0.6)
     return fig
 
 
@@ -328,55 +270,44 @@ def draw_ladder(data: dict[str, list[dict[str, float]]]):
 
 def draw_levels(data: dict[str, list[dict[str, float]]]):
     plt = _plt()
-    fig, (left, right) = plt.subplots(
-        1, 2, figsize=(7.0, 2.7), width_ratios=(1, 1.7), layout="constrained"
-    )
+    fig = plt.figure(figsize=(7.0, 2.3), layout="constrained")
+    grid = fig.add_gridspec(1, 1 + len(REPLAYED), width_ratios=(1.7, 1, 1, 1, 1))
+    left = fig.add_subplot(grid[0])
     x = range(len(MATH_LEVELS))
     names = [lv[1:] for lv in MATH_LEVELS]
     ours = data["ours"]
     saved = [-r["tok"] for r in ours]
-    left.bar(x, saved, width=0.5, color=BLUE)
-    err = [
-        [s + r["tok_hi"] for s, r in zip(saved, ours, strict=True)],
-        [-r["tok_lo"] - s for s, r in zip(saved, ours, strict=True)],
-    ]
-    left.errorbar(x, saved, yerr=err, fmt="none", ecolor=INK, elinewidth=0.9)
+    left.bar(x, saved, width=0.55, color=BLUE)
     for i, (s, r) in enumerate(zip(saved, ours, strict=True)):
+        left.vlines(i, -r["tok_hi"], -r["tok_lo"], color=INK, lw=0.9)
         left.annotate(
-            f"{s:.0f}",
-            (i, -r["tok_lo"]),
-            (0, 2),
-            textcoords="offset points",
-            ha="center",
+            f"{s:.0f}", (i, -r["tok_lo"]), (0, 2), textcoords="offset points", ha="center"
         )
-    left.set_xticks(x, names)
-    left.set_xlabel("MATH level")
     left.set_ylim(0, 80)
-    left.grid(True, axis="y")
-    left.set_title("Tokens saved by our brake (%)")
+    left.set_yticks([0, 20, 40, 60])
+    left.set_ylabel("Tokens saved (%)")
+    left.set_title("Brake (ours)")
 
+    first = None
     for j, (m, label) in enumerate(REPLAYED):
-        off = (j - 1.5) * 0.17
+        ax = fig.add_subplot(grid[j + 1], sharey=first)
+        color = BLUE if m == "ours" else BASE
         for i, r in enumerate(data[m]):
-            color = BLUE if m == "ours" else BASE
-            right.vlines(i + off, r["acc_lo"], r["acc_hi"], color=color, lw=1.1, alpha=0.6)
-            right.plot(
-                i + off,
-                r["acc"],
-                MARKERS[m],
-                ms=6,
-                color=color,
-                mec="white",
-                mew=0.8,
-                label=label if i == 0 else None,
-            )
-    _zero(right, "y")
-    right.set_xticks(x, names)
-    right.set_xlabel("MATH level")
-    right.yaxis.set_major_formatter(_signed)
-    right.grid(True, axis="y")
-    right.set_title("Change in accuracy vs CoT (pp)")
-    right.legend(loc="lower left", ncols=2, handletextpad=0.2)
+            ax.vlines(i, r["acc_lo"], r["acc_hi"], color=color, lw=1.4)
+            ax.plot(i, r["acc"], "o", ms=5.5, color=color, mec="white", mew=0.8)
+        _zero(ax, "y")
+        ax.set_title(label)
+        if first is None:
+            first = ax
+            ax.yaxis.set_major_formatter(_signed)
+            ax.set_ylabel("Accuracy vs CoT (pp)")
+        else:
+            ax.tick_params(labelleft=False)
+    for ax in fig.axes:
+        ax.set_xticks(x, names)
+        ax.set_xlim(-0.6, len(names) - 0.4)
+        ax.set_xlabel("MATH level")
+        ax.grid(True, axis="y")
     return fig
 
 
@@ -386,7 +317,7 @@ def draw_online(rows: list[dict[str, Any]]):
 
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.6), sharey=True, layout="constrained")
     groups = list(dict.fromkeys(r["group"] for r in rows))
-    style = {"bob": (ORANGE, "o", -0.18), "eager": (BASE, MARKERS["eager"], 0.22)}
+    style = {"bob": (ORANGE, "o", -0.18), "eager": (BASE, "X", 0.22)}
     for ax, k in zip(axes, ("acc", "tok"), strict=True):
         for r in rows:
             color, marker, off = style[r["method"]]

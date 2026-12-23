@@ -55,11 +55,14 @@ def test_delta_units():
     assert d["acc_lo"] == pytest.approx(-2.3) and d["tok_hi"] == pytest.approx(-39.7)
 
 
-def test_pareto_uses_frozen_configs_and_drops_partial_online_runs():
+def test_pareto_uses_frozen_configs_and_rejects_partial_online_runs():
     rows = {r["key"]: r for r in F.pareto_rows(_p4(), _h2(), "math500")}
     assert rows["ours"]["acc"] == pytest.approx(-1.0)  # not the unfrozen +50
-    assert "brake" not in rows and {"bob", "eager", "maj2"} <= set(rows)  # brake ran on 262 only
-    assert "brake" in {r["key"] for r in F.pareto_rows(_p4(), _h2(), "aime")}
+    assert list(rows) == ["ours", "deer", "dynasor", "eat", "bob", "eager", "maj2"]
+    h2 = _h2()
+    h2["tests"]["math500"]["vs_cot"]["bob"]["n_problems"] = 262
+    with pytest.raises(ValueError, match="bob"):
+        F.pareto_rows(_p4(), h2, "math500")
 
 
 def test_missing_frozen_config_is_an_error():
