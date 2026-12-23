@@ -180,8 +180,8 @@ def _plt():
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
-            "font.size": 8,
-            "axes.titlesize": 8.5,
+            "font.size": 9,  # the smallest size AAAI allows, figures are drawn at print size
+            "axes.titlesize": 9.5,
             "axes.titleweight": "bold",
             "axes.titlelocation": "left",
             "axes.labelcolor": MUTED,
@@ -215,16 +215,18 @@ def _zero(ax, axis: str) -> None:
 
 def draw_pareto(data: dict[str, list[dict[str, Any]]]):
     plt = _plt()
+    from matplotlib.ticker import MaxNLocator
+
     # Label offsets in points, set by hand after looking at the render.
     place = {
         "math500": {
             "ours": (-7, -3, "right"),
             "deer": (-7, -3, "right"),
-            "dynasor": (0, -40, "center"),
+            "dynasor": (-11, -38, "center"),
             "eat": (7, -3, "left"),
             "maj2": (0, 13, "center"),
-            "bob": (8, -3, "left"),
-            "eager": (8, -3, "left"),
+            "bob": (-8, -3, "right"),
+            "eager": (8, -13, "left"),
         },
         "aime": {
             "ours": (7, -4, "left"),
@@ -233,11 +235,14 @@ def draw_pareto(data: dict[str, list[dict[str, Any]]]):
             "eat": (-7, -3, "right"),
             "maj2": (0, 13, "center"),
             "brake": (7, 2, "left"),
-            "bob": (0, -15, "center"),
-            "eager": (0, 9, "center"),
+            "bob": (-8, -17, "center"),
+            "eager": (-8, 12, "center"),
         },
     }
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.9), layout="constrained")
+    # No free space next to this point, so a thin line joins it to its label.
+    leader = {("math500", "dynasor")}
+    left_room = {"math500": 0.42, "aime": 0.18}  # for the labels left of the points
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.1), layout="constrained")
     for ax, (b, rows) in zip(axes, data.items(), strict=True):
         for r in rows:
             color = {"ours": BLUE, "brake": BLUE, "bob": ORANGE}.get(r["key"], BASE)
@@ -259,28 +264,39 @@ def draw_pareto(data: dict[str, list[dict[str, Any]]]):
                 (dx, dy),
                 textcoords="offset points",
                 ha=ha,
-                fontsize=7,
                 zorder=4,
                 bbox={"fc": "white", "ec": "none", "pad": 0.4, "alpha": 0.8},
+                arrowprops={
+                    "arrowstyle": "-",
+                    "color": MUTED,
+                    "lw": 0.7,
+                    "shrinkA": 0,
+                    "shrinkB": 4,
+                }
+                if (b, r["key"]) in leader
+                else None,
             )
         _zero(ax, "x")
         _zero(ax, "y")
         ax.grid(True)
         ax.xaxis.set_major_formatter(_signed)
         ax.yaxis.set_major_formatter(_signed)
+        # Whole steps only, because the labels are rounded.
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 5, 10], integer=True))
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6, steps=[1, 2, 5, 10], integer=True))
         ax.set_title(TITLES[b])
         ax.set_xlabel("Change in generated tokens vs CoT (%)")
         lo, hi = ax.get_xlim()
-        ax.set_xlim(lo - 0.18 * (hi - lo), hi + 0.08 * (hi - lo))
+        ax.set_xlim(lo - left_room[b] * (hi - lo), hi + 0.12 * (hi - lo))
         lo, hi = ax.get_ylim()
-        ax.set_ylim(lo - 0.05 * (hi - lo), hi)
+        ax.set_ylim(lo - 0.1 * (hi - lo), hi)
     axes[0].set_ylabel("Change in accuracy vs CoT (pp)")
     dot = {"marker": "o", "ls": "", "ms": 6, "color": MUTED}
     handles = [
         plt.Line2D([], [], label="Replayed on CoT logs", mec="white", **dot),
         plt.Line2D([], [], label="Online run", mfc="white", mew=1.6, **dot),
     ]
-    fig.legend(handles=handles, loc="outside upper right", ncols=2, fontsize=7)
+    fig.legend(handles=handles, loc="outside upper right", ncols=2)
     return fig
 
 
@@ -288,9 +304,7 @@ def _hbars(ax, labels, values, color, fmt) -> None:
     y = range(len(values))
     ax.barh(y, values, height=0.5, color=color)
     for i, v in zip(y, values, strict=True):
-        ax.annotate(
-            fmt.format(v), (v, i), (3, 0), textcoords="offset points", va="center", fontsize=7
-        )
+        ax.annotate(fmt.format(v), (v, i), (3, 0), textcoords="offset points", va="center")
     ax.set_yticks(y, labels, color=INK)
     ax.set_ylim(len(values) - 0.5, -0.5)
     ax.set_xlim(0, 100)
@@ -315,10 +329,10 @@ def draw_ladder(data: dict[str, list[dict[str, float]]]):
 def draw_levels(data: dict[str, list[dict[str, float]]]):
     plt = _plt()
     fig, (left, right) = plt.subplots(
-        1, 2, figsize=(7.0, 2.6), width_ratios=(1, 1.7), layout="constrained"
+        1, 2, figsize=(7.0, 2.7), width_ratios=(1, 1.7), layout="constrained"
     )
     x = range(len(MATH_LEVELS))
-    names = [f"Level {lv[1:]}" for lv in MATH_LEVELS]
+    names = [lv[1:] for lv in MATH_LEVELS]
     ours = data["ours"]
     saved = [-r["tok"] for r in ours]
     left.bar(x, saved, width=0.5, color=BLUE)
@@ -334,9 +348,9 @@ def draw_levels(data: dict[str, list[dict[str, float]]]):
             (0, 2),
             textcoords="offset points",
             ha="center",
-            fontsize=7,
         )
     left.set_xticks(x, names)
+    left.set_xlabel("MATH level")
     left.set_ylim(0, 80)
     left.grid(True, axis="y")
     left.set_title("Tokens saved by our brake (%)")
@@ -358,10 +372,11 @@ def draw_levels(data: dict[str, list[dict[str, float]]]):
             )
     _zero(right, "y")
     right.set_xticks(x, names)
+    right.set_xlabel("MATH level")
     right.yaxis.set_major_formatter(_signed)
     right.grid(True, axis="y")
     right.set_title("Change in accuracy vs CoT (pp)")
-    right.legend(loc="lower left", ncols=2, fontsize=7, handletextpad=0.2)
+    right.legend(loc="lower left", ncols=2, handletextpad=0.2)
     return fig
 
 
@@ -384,7 +399,6 @@ def draw_online(rows: list[dict[str, Any]]):
                 (0, 6),
                 textcoords="offset points",
                 ha="center",
-                fontsize=7,
                 bbox={"fc": "white", "ec": "none", "pad": 0.3},
             )
         _zero(ax, "x")
@@ -401,13 +415,13 @@ def draw_online(rows: list[dict[str, Any]]):
         plt.Line2D([], [], marker=style[m][1], color=style[m][0], ms=6, mec="white", label=n)
         for m, n in names.items()
     ]
-    fig.legend(handles=handles, loc="outside upper right", ncols=2, fontsize=7)
+    fig.legend(handles=handles, loc="outside upper right", ncols=2)
     return fig
 
 
 def draw_overthinking(rows: list[dict[str, Any]]):
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(3.4, 2.1), layout="constrained")
+    fig, ax = plt.subplots(figsize=(3.3, 2.2), layout="constrained")
     benches = list(dict.fromkeys(r["benchmark"] for r in rows))
     style = {"first": (BLUE, -0.19), "settled": (AQUA, 0.19)}
     for r in rows:
@@ -422,7 +436,6 @@ def draw_overthinking(rows: list[dict[str, Any]]):
             (0, 2),
             textcoords="offset points",
             ha="center",
-            fontsize=7.5,
         )
     ax.set_xticks(range(len(benches)), [TITLES[b] for b in benches], color=INK)
     ax.set_ylim(0, 100)
@@ -430,7 +443,7 @@ def draw_overthinking(rows: list[dict[str, Any]]):
     ax.set_xlim(-0.6, len(benches) - 0.4)
     ax.grid(True, axis="y")
     ax.set_title("Share of CoT tokens (%)")
-    ax.legend(loc="upper right", fontsize=7, handlelength=1, handleheight=1)
+    ax.legend(loc="upper right", handlelength=1, handleheight=1)
     return fig
 
 
