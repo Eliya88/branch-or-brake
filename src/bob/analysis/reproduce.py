@@ -12,6 +12,9 @@ Two CoT references appear, as in the reports. Replayed methods are compared with
 on the same annotated traces (truncated traces get a forced final answer). Online methods and
 Majority@N are compared with the mean over all logged CoT samples.
 
+The Qwen3-8B rows are a transfer test (spec row 13): the thresholds tuned on R1-Distill, replayed
+on another model's logs. They are not part of H1-H3, which were fixed for R1-Distill.
+
 `--regrade` downloads MATH-500 and AIME from the Hugging Face Hub at the pinned revisions and
 grades the released CoT and online answers again. The replay file has no answers, only
 per-problem means, so it is not regraded.
@@ -37,7 +40,14 @@ RELEASED = Path(__file__).resolve().parents[3] / "released"
 COT, REPLAY, ONLINE = "cot.csv.gz", "replay.csv.gz", "online.csv.gz"
 EXPECTED = "main_table.json"
 BENCHMARKS = ("math500", "aime")
-TITLES = {"math500": "MATH-500", "aime": "AIME 2024-2025"}
+# Transfer test on a second model: logs and replays only, no online runs, not in H1-H3.
+TRANSFER = "math500-qwen3"
+DATASETS = {"math500": "math500", "aime": "aime", TRANSFER: "math500"}
+TITLES = {
+    "math500": "MATH-500",
+    "aime": "AIME 2024-2025",
+    TRANSFER: "MATH-500 on Qwen3-8B (transfer test)",
+}
 REPLAY_NAMES = {
     "ours": "Brake only (ours)",
     "deer": "DEER",
@@ -115,7 +125,8 @@ def reproduce(data: Released, n_resamples: int = N_RESAMPLES) -> dict[str, Any]:
 
     table: list[dict[str, Any]] = []
     h3_out: dict[str, Any] = {}
-    for b in BENCHMARKS:
+    brake_vs_deer: dict[str, Any] = {}
+    for b in DATASETS:
         rp = data[REPLAY][data[REPLAY].benchmark == b]
         replays = {k: g.set_index("problem_id") for k, g in rp.groupby(["method", "config"])}
         frozen = set(
@@ -130,6 +141,9 @@ def reproduce(data: Released, n_resamples: int = N_RESAMPLES) -> dict[str, Any]:
                 r = paired_bootstrap(replays[key], cot, n_resamples)
                 table.append(_row(b, "replay", m, name, per, r))
 
+        ours, deer = (next(k for k in frozen if k[0] == m) for m in ("ours", "deer"))
+        brake_vs_deer[b] = paired_bootstrap(replays[ours], replays[deer], n_resamples)
+
         samples = cot_samples(data, b)
         k = len(samples) // len({s["problem_id"] for s in samples})
         ns = sorted({1, *[2**i for i in range(1, int(math.log2(k)) + 1)], k})
@@ -138,6 +152,8 @@ def reproduce(data: Released, n_resamples: int = N_RESAMPLES) -> dict[str, Any]:
             r = paired_bootstrap(t, maj[1], n_resamples)
             name = "CoT (all samples)" if n == 1 else f"Majority@{n}"
             table.append(_row(b, "logs", f"majority@{n}", name, f"{k} samples", r))
+        if b not in BENCHMARKS:
+            continue
 
         online = data[ONLINE][data[ONLINE].benchmark == b]
         for m, name in ONLINE_NAMES.items():
@@ -185,6 +201,7 @@ def reproduce(data: Released, n_resamples: int = N_RESAMPLES) -> dict[str, Any]:
             "supported": pair["d_accuracy"] > 0 and pair["p_one_sided"] < H2_ALPHA,
         },
         "h3": {"benchmarks": h3_out, "supported": all(r["supported"] for r in h3_out.values())},
+        "brake_vs_deer": brake_vs_deer,
     }
 
 
@@ -210,7 +227,7 @@ def regrade(data: Released, workers: int) -> dict[str, dict[str, int]]:
     from bob.data.loaders import load as load_dataset
     from bob.grading.grader import Grader
 
-    gold = {b: {p.problem_id: p.gold for p in load_dataset(b)} for b in BENCHMARKS}
+    gold = {b: {p.problem_id: p.gold for p in load_dataset(d)} for b, d in DATASETS.items()}
     out = {}
     for name, col in ((COT, "extracted"), (ONLINE, "answer")):
         df = data[name]
@@ -229,9 +246,9 @@ def regrade(data: Released, workers: int) -> dict[str, dict[str, int]]:
 
 def markdown(result: dict[str, Any]) -> str:
     lines = []
-    for b in BENCHMARKS:
+    for b, title in TITLES.items():
         lines += [
-            f"### {TITLES[b]}",
+            f"### {title}",
             "",
             "| Method | Source | Problems | Accuracy | Mean tokens | Accuracy vs CoT (pp) | Tokens vs CoT |",
             "|---|---|---|---|---|---|---|",
@@ -272,6 +289,11 @@ def markdown(result: dict[str, Any]) -> str:
             f"tokens {100 * h2['d_tokens_rel']:+.0f}%"
         ),
         f"- H3 {verdict(h3_)}: baselines that dominate Branch-or-Brake: {dom}",
+    ]
+    lines += [
+        f"- Replayed brake vs DEER on {TITLES[b]}: accuracy {ci(r)}, "
+        f"tokens {100 * r['d_tokens_rel']:+.1f}%"
+        for b, r in result["brake_vs_deer"].items()
     ]
     return "\n".join(lines)
 

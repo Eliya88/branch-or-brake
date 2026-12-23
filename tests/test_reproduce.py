@@ -12,6 +12,7 @@ from bob.analysis.reproduce import (
     ONLINE,
     RELEASED,
     REPLAY,
+    TRANSFER,
     cot_samples,
     diff,
     load,
@@ -37,11 +38,24 @@ def test_released_logs_reproduce_the_main_table(result):
 
 def test_every_sample_is_released_once(data):
     cot = data[COT]
-    assert cot.groupby("benchmark").size().to_dict() == {"aime": 960, "math500": 4000}
+    assert cot.groupby("benchmark").size().to_dict() == {
+        "aime": 960,
+        "math500": 4000,
+        "math500-qwen3": 1000,
+    }
     assert not cot.duplicated(["benchmark", "problem_id", "seed", "sample_idx"]).any()
     online = data[ONLINE]
     assert not online.duplicated(["run_id", "method", "problem_id", "seed", "sample_idx"]).any()
     assert not data[REPLAY].duplicated(["benchmark", "method", "config", "problem_id"]).any()
+
+
+def test_transfer_rows_stay_out_of_the_hypotheses(result):
+    """Qwen3-8B is a transfer test: replays and logs only, never part of H1-H3."""
+    rows = [r for r in result["table"] if r["benchmark"] == TRANSFER]
+    assert {r["source"] for r in rows} == {"replay", "logs"}
+    assert set(result["h3"]["benchmarks"]) == {"math500", "aime"}
+    assert result["h2"]["n_problems"] == 322
+    assert "Qwen3-8B" in markdown(result)
 
 
 def test_released_answers_are_short(data):

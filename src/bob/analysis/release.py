@@ -6,10 +6,11 @@ The full logs (generated text, token ids, hidden-state features) are gigabytes a
 cluster storage. The main table needs only one outcome per sample, so this writes three
 gzipped CSV files without any problem text or generated text:
 
-* `cot.csv.gz`: every logged CoT sample (8 per MATH-500 problem, 16 per AIME problem) with its
-  extracted answer, correctness and token count. Also feeds Majority@N.
+* `cot.csv.gz`: every logged CoT sample (8 per MATH-500 problem, 16 per AIME problem, 2 per
+  MATH-500 problem for the Qwen3-8B transfer test, benchmark `math500-qwen3`) with its extracted answer, correctness and token count. Also feeds Majority@N.
 * `replay.csv.gz`: every replayed brake-side configuration (`bob.analysis.p4_replay`), one row
-  per problem, averaged over the annotated traces (4 per MATH-500 problem, 8 per AIME problem).
+  per problem, averaged over the annotated traces (4 per MATH-500 problem, 8 per AIME problem,
+  2 for Qwen3-8B).
 * `online.csv.gz`: every online test result (`bob.orchestration.branch_sweep`) with the voted
   answer, correctness and token counts. A method is released for a run only when the run has
   all its results, so an ablation that is still running is left out.
@@ -30,12 +31,22 @@ import pandas as pd
 from bob.analysis.branch_sweep_report import grade_rows
 from bob.analysis.h3_pareto import ONLINE_RUNS
 from bob.analysis.p5_report import COT_LOGS, KEY, load_cot, load_method, n_expected
-from bob.analysis.reproduce import COT, EXPECTED, ONLINE, RELEASED, REPLAY, load, reproduce
+from bob.analysis.reproduce import (
+    COT,
+    EXPECTED,
+    ONLINE,
+    RELEASED,
+    REPLAY,
+    TRANSFER,
+    load,
+    reproduce,
+)
 from bob.orchestration import runinfo
 from bob.orchestration.branch_sweep import FROZEN_METHODS
 from bob.orchestration.generate import DEFAULT_TAG, load_problems, run_root
 from bob.orchestration.registry import load_registry_entry
 
+LOGS = {**COT_LOGS, TRANSFER: "p6-qwen3-math500-gen"}
 COT_COLUMNS = [
     "benchmark",
     "problem_id",
@@ -75,8 +86,8 @@ def write_csv(df: pd.DataFrame, path: Path) -> None:
 
 def cot_rows(tag: str) -> pd.DataFrame:
     frames = []
-    for benchmark in COT_LOGS:
-        run_id, rows = load_cot(benchmark, tag)
+    for benchmark in LOGS:
+        run_id, rows = load_cot(benchmark, tag, LOGS)
         cfg = load_registry_entry(run_id)
         n = n_expected(cfg, len({r["problem_id"] for r in rows}))
         if not rows or len(rows) != n:
@@ -92,7 +103,7 @@ def cot_rows(tag: str) -> pd.DataFrame:
 
 def replay_rows(tag: str) -> pd.DataFrame:
     frames = []
-    for benchmark, run_id in COT_LOGS.items():
+    for benchmark, run_id in LOGS.items():
         a = run_root(load_registry_entry(run_id), tag) / "analysis"
         report = json.loads((a / "p4_replay.json").read_text(encoding="utf-8"))
         frozen = set(report["frozen"].items()) | {("cot", "cot")}

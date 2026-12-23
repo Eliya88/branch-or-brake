@@ -199,8 +199,10 @@ def compare(
     return out
 
 
-def load_cot(dataset: str, tag: str) -> tuple[str, list[dict[str, Any]]]:
-    cot_cfg = load_registry_entry(COT_LOGS[dataset])
+def load_cot(
+    dataset: str, tag: str, logs: dict[str, str] = COT_LOGS
+) -> tuple[str, list[dict[str, Any]]]:
+    cot_cfg = load_registry_entry(logs[dataset])
     rows = [
         r
         for k in range(cot_cfg.shards)
