@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, BinaryIO, Self
 
 REPO_DIR = Path(__file__).resolve().parents[3]
 LIBRARIES = ("torch", "transformers", "vllm", "math-verify", "datasets", "accelerate")
@@ -138,9 +138,37 @@ def write_json(path: Path, obj: Any) -> None:
     tmp.replace(path)
 
 
+def _repair_tail(fh: BinaryIO) -> None:
+    """Fix a last line without a newline, left by a job killed mid-write. A record that is
+    whole gets its newline. Half a record is cut off, or the next one would be glued to it
+    and both would be unreadable. Leaves the position at the end of the file."""
+    end = fh.seek(0, os.SEEK_END)
+    if end == 0:
+        return
+    fh.seek(end - 1)
+    if fh.read(1) == b"\n":
+        return
+    fh.seek(0)
+    start = 0
+    for line in fh:
+        tail = line
+        start += len(line)
+    start -= len(tail)
+    try:
+        json.loads(tail)
+    except ValueError:  # bad JSON, or cut inside a UTF-8 character
+        fh.truncate(start)
+        fh.seek(start)
+    else:
+        fh.write(b"\n")
+
+
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    line = json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n"
+    path.touch()
+    with path.open("r+b") as fh:
+        _repair_tail(fh)
+        fh.write(line)
         fh.flush()
         os.fsync(fh.fileno())
 
@@ -149,12 +177,12 @@ def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     """Records in order. A truncated last line (job killed mid-write) is skipped."""
     if not path.exists():
         return
-    with path.open(encoding="utf-8") as fh:
+    with path.open("rb") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
             try:
                 yield json.loads(line)
-            except json.JSONDecodeError:
+            except ValueError:  # bad JSON, or cut inside a UTF-8 character
                 continue

@@ -6,6 +6,10 @@ below was chosen on the pilot (300 MATH-train problems, 60 per level, 4 samples 
 log statistic was used. The Objective 2 test stage, the P4 replays and the P5/P6 test runs
 start only after the FREEZE-1 tag.
 
+Note added Dec 23, 2026: "the spec" below is the project's internal plan, which is not public.
+Its evaluation rules ("spec E" and "B.6") are in [protocol.md](protocol.md). Only this note and
+the links to that file were added after the tag.
+
 ## 1. Shared settings
 
 | Item | Frozen value |
@@ -63,7 +67,7 @@ Rerun of pass 3 with corrected metrics: same picks.
   ΔAUROC(M2 - M1): Y1 +0.003, Y2 0.000.
 * Test stage: `python -m bob.analysis.objective2 test --run p2-math500-gen --confirm-frozen`
   and the same for `p2-aime-gen`, 10,000 problem-clustered bootstrap resamples. The decision
-  rules of spec E are unchanged.
+  rules of spec E ([protocol.md](protocol.md), section 3) are unchanged.
 
 ## 4. Branch side (online sweep, row 6a)
 
@@ -137,7 +141,8 @@ cap). Neither AIME shape was run in row 6a, which used MATH L4-5 at 16,384.
 
 ## 5. Hypotheses
 
-H1, H2, H3, the statistics and the Objective 2 decision rules are those of spec E, unchanged.
+H1, H2, H3, the statistics and the Objective 2 decision rules are those of spec E, unchanged
+([protocol.md](protocol.md), sections 1 to 3).
 For H1 the method is Branch-or-Brake with the frozen brake and branch configurations above.
 H2's comparator is brake-only ours online with the same per-branch seeds (row 7b).
 
