@@ -256,7 +256,9 @@ one 24 GB card, where the paper uses up to 32. No code was copied from the origi
 
 ## Generative-AI use
 
-Claude Code was used to write and review code, tests and documentation.
+We used Claude Code to write and review code, tests and documentation, and to run analyses. Claude
+also made all failure labels and drafted the grading audit. The first draft of the project report was
+written with Claude Code from our logs and notes. The authors are responsible for the final content.
 
 ## License
 
