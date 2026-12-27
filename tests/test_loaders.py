@@ -52,3 +52,14 @@ def test_math_train_has_no_math500_overlap():
     train = loaders.load_math_train()
     assert len(train) > 7400
     assert loaders.overlapping_ids(train, loaders.load_math500()) == []
+
+
+@pytest.mark.network
+def test_contests_size_ids_and_no_overlap():
+    contests = loaders.load_contests()
+    ids = [p.problem_id for p in contests]
+    assert len(ids) == len(set(ids)) == 242
+    assert not set(ids) & set(loaders.CONTEST_EXCLUDED)
+    assert all(p.gold and "," not in p.gold for p in contests)
+    for other in (loaders.load_math500(), loaders.load_aime(), loaders.load_math_train()):
+        assert loaders.overlapping_ids(contests, other) == []

@@ -30,6 +30,37 @@ PINS: dict[str, DatasetPin] = {
     ),
     "aime2024": DatasetPin("Maxwell-Jia/AIME_2024", "8d88b2876a82a080e2f172cc9b25d0d9d2cb4792"),
     "aime2025": DatasetPin("opencompass/AIME2025", "a6ad95f611d72cf628a80b58bd0432ef6638f958"),
+    # MathArena copies of 2025-2026 contests, all held after the main model's release (FREEZE-2)
+    "aime_2026": DatasetPin("MathArena/aime_2026", "d61f486805306e6e6b5913504c07763a99e1b112"),
+    "hmmt_feb_2026": DatasetPin(
+        "MathArena/hmmt_feb_2026", "589a53fe152febc0f4f99f3e561007bf8da8e664"
+    ),
+    "hmmt_nov_2025": DatasetPin(
+        "MathArena/hmmt_nov_2025", "118dbfb45c4c9467c672268ed55166642897aa46"
+    ),
+    "hmmt_feb_2025": DatasetPin(
+        "MathArena/hmmt_feb_2025", "6fdc4277120810ff75aa22d2d5489b91f7a262a1"
+    ),
+    "brumo_2025": DatasetPin("MathArena/brumo_2025", "6de9bc0987f5710c6376ee980e1483dbeb55cfda"),
+    "cmimc_2025": DatasetPin("MathArena/cmimc_2025", "7b3ca7c4b417d31b1f97f781f39fc4f97f1b9185"),
+    "smt_2025": DatasetPin("MathArena/smt_2025", "d8e99d83f1583842f46d4953cd960eea5d887e45"),
+}
+
+CONTESTS = (
+    "aime_2026",
+    "hmmt_feb_2026",
+    "hmmt_nov_2025",
+    "hmmt_feb_2025",
+    "brumo_2025",
+    "cmimc_2025",
+    "smt_2025",
+)
+# Fixed before the run, from the gold answers only: the task must have one exact answer.
+CONTEST_EXCLUDED = {
+    "hmmt_feb_2025/10": "two values",
+    "brumo_2025/23": "four values",
+    "smt_2025/32": "a triple",
+    "cmimc_2025/30": "a rounded decimal",
 }
 
 MATH_SUBJECTS = (
@@ -135,6 +166,28 @@ def load_aime2025() -> list[Problem]:
     return problems
 
 
+def load_contests() -> list[Problem]:
+    """The FREEZE-2 test set: seven MathArena contests, 246 problems minus CONTEST_EXCLUDED.
+
+    Ids are `<contest>/<problem number>`.
+    """
+    problems = []
+    for name in CONTESTS:
+        rows = sorted(_load(name, split="train"), key=lambda r: int(r["problem_idx"]))
+        for r in rows:
+            pid = f"{name}/{r['problem_idx']}"
+            if pid not in CONTEST_EXCLUDED:
+                problems.append(
+                    Problem(
+                        problem_id=pid,
+                        benchmark="contests",
+                        question=r["problem"],
+                        gold=str(r["answer"]),
+                    )
+                )
+    return problems
+
+
 def _aime_sort_key(problem_id: str) -> tuple[int, int, int]:
     year, part, number = problem_id.split("-")
     return int(year), len(part), int(number)
@@ -156,6 +209,7 @@ LOADERS = {
     "aime2024": load_aime2024,
     "aime2025": load_aime2025,
     "aime": load_aime,
+    "contests": load_contests,
     "pilot": load_pilot,
 }
 
