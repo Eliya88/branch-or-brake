@@ -93,6 +93,9 @@ same rule.
 * **Majority@N on cut-off traces.** The plan gave these the forced answer too. The analysis
   uses the logged samples as they are, so a cut-off trace has no vote. For this reason the
   README compares Majority@N with the mean of the logged samples, not with the replayed CoT.
+  *Correction, Dec 28, 2026:* a cut-off trace does vote if its text already contains a boxed
+  answer. This happened in 9 of 4,000 samples on MATH-500 (4 correct), 3 of 960 on AIME
+  2024-25 (none correct) and 8 on Qwen3-8B (5 correct). The reported numbers include these votes.
 * **No online ablation without drift.** FREEZE-1 has no drift arm, so this ablation would
   equal the frozen method. It was dropped on the day of the freeze.
 * **Runs added later.** The no-pruning ablation and the Qwen3-8B transfer test use the frozen

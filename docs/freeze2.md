@@ -83,3 +83,12 @@ accuracy per contest.
 * A failed or stopped shard is resumed with the same command and seeds.
 * Problems are not removed later. If a gold answer turns out to be wrong, the main result keeps it
   and a corrected number is given next to it.
+
+## 7. Note added after the run (Dec 28, 2026)
+
+The text above is unchanged. Section 5 says that a cut-off trace has no vote in Majority@N. The
+frozen code (`p4_replay`) does give it a vote if its text already contains a boxed answer. This
+happened in 6 of the 87 cut-off traces, and all 6 answers were wrong. The reported H4b result is
+the output of the frozen code, +7.0 pp [+3.8, +10.1]. Without these six votes it is +6.9 pp
+[+3.7, +10.1], so the conclusion is the same. `python -m bob.analysis.restart_breakdown` prints
+both numbers and the other exploratory checks.
