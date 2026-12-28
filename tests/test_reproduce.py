@@ -12,6 +12,7 @@ from bob.analysis.reproduce import (
     ONLINE,
     RELEASED,
     REPLAY,
+    RESTART,
     TRANSFER,
     cot_samples,
     diff,
@@ -62,6 +63,28 @@ def test_released_answers_are_short(data):
     """Only final answers are released, never reasoning text."""
     assert data[COT].extracted.str.len().max() < 300
     assert data[ONLINE].answer.str.len().max() < 300
+    for col in ("answer", "cot_answer", "extracted"):
+        assert data[RESTART][col].str.len().max() < 300
+
+
+def test_restart_samples_are_complete(data):
+    df = data[RESTART]
+    assert len(df) == 968
+    assert set(df.groupby("problem_id").size()) == {4}
+    assert not df.duplicated(["problem_id", "seed", "sample_idx"]).any()
+
+
+def test_h4_matches_the_reported_numbers(result):
+    """The numbers in the report, from the frozen analysis of the full logs."""
+    h4 = result["h4"]
+    assert h4["H4_supported"]
+    assert h4["n_problems"] == 242
+    assert h4["table"]["restart"]["accuracy"] == pytest.approx(0.45144628099173556)
+    assert h4["table"]["restart"]["tokens"] == pytest.approx(29488.7803030303)
+    assert h4["H4a_vs_brake"]["d_accuracy_ci95"] == pytest.approx([0.0547521, 0.1157025], abs=1e-6)
+    b = h4["H4b_vs_majority_equal_tokens"]
+    assert b["d_accuracy"] == pytest.approx(0.06959015763553211)
+    assert b["d_accuracy_ci95"] == pytest.approx([0.0379611, 0.1012187], abs=1e-6)
 
 
 def test_partial_online_method_is_labelled(result):
@@ -81,7 +104,7 @@ def test_missing_answer_survives_the_round_trip(tmp_path):
             "truncated": [1, 0, 0],
         }
     )
-    for name in (COT, REPLAY, ONLINE):
+    for name in (COT, REPLAY, ONLINE, RESTART):
         write_csv(cot, tmp_path / name)
     rows = cot_samples(load(tmp_path), "aime")
     assert [r["extracted"] for r in rows] == [None, "NA", "007"]

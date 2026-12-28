@@ -1,9 +1,9 @@
 """Build the small public logs in `released/` from the full run directories.
 
-    python -m bob.analysis.release [--out released] [--workers 8]
+    python -m bob.analysis.release [--out released] [--workers 8] [--parts restart]
 
 The full logs (generated text, token ids, hidden-state features) are gigabytes and stay on
-cluster storage. The main table needs only one outcome per sample, so this writes three
+cluster storage. The main table needs only one outcome per sample, so this writes four
 gzipped CSV files without any problem text or generated text:
 
 * `cot.csv.gz`: every logged CoT sample (8 per MATH-500 problem, 16 per AIME problem, 2 per
@@ -14,6 +14,11 @@ gzipped CSV files without any problem text or generated text:
 * `online.csv.gz`: every online test result (`bob.orchestration.branch_sweep`) with the voted
   answer, correctness and token counts. A method is released for a run only when the run has
   all its results, so an ablation that is still running is left out.
+* `restart.csv.gz`: every sample of the 2025-2026 contests run (4 per problem), braked and in full,
+  the input of the H4 test (`bob.analysis.restart`). `extracted` is the logged answer Majority@N
+  uses, `cot_answer` the normalized one the restart rule uses, empty for a truncated trace.
+
+`--parts` rebuilds only the named files and keeps the others.
 
 It then writes `main_table.json`, the numbers `python -m bob.analysis.reproduce --check`
 compares against.
@@ -37,6 +42,7 @@ from bob.analysis.reproduce import (
     ONLINE,
     RELEASED,
     REPLAY,
+    RESTART,
     TRANSFER,
     load,
     reproduce,
@@ -46,6 +52,7 @@ from bob.orchestration.branch_sweep import FROZEN_METHODS
 from bob.orchestration.generate import DEFAULT_TAG, load_problems, run_root
 from bob.orchestration.registry import load_registry_entry
 
+PARTS = {"cot": COT, "replay": REPLAY, "online": ONLINE, "restart": RESTART}
 LOGS = {**COT_LOGS, TRANSFER: "p6-qwen3-math500-gen"}
 COT_COLUMNS = [
     "benchmark",
@@ -76,6 +83,24 @@ ONLINE_COLUMNS = [
     "g_probe",
     "g_final",
     "total_generated",
+]
+
+RESTART_RUN = "p7-contests-gen"
+RESTART_COLUMNS = [
+    "problem_id",
+    "seed",
+    "sample_idx",
+    "answer",
+    "correct",
+    "tokens",
+    "fallback",
+    "stop_reason",
+    "cot_answer",
+    "cot_correct",
+    "gen_tokens",
+    "truncated",
+    "extracted",
+    "extracted_correct",
 ]
 
 
@@ -149,20 +174,43 @@ def online_rows(tag: str, workers: int) -> pd.DataFrame:
     return df[ONLINE_COLUMNS].sort_values(["run_id", "method", "problem_id", "seed", "sample_idx"])
 
 
+def restart_rows(tag: str) -> pd.DataFrame:
+    key = ["problem_id", "seed", "sample_idx"]
+    df = pd.read_parquet(
+        run_root(load_registry_entry(RESTART_RUN), tag) / "analysis" / "restart_samples.parquet"
+    )
+    _, rows = load_cot("contests", tag, {"contests": RESTART_RUN})
+    logged = pd.DataFrame(rows)[[*key, "gen_tokens", "truncated", "extracted", "correct"]]
+    logged = logged.rename(columns={"correct": "extracted_correct"})
+    out = df.merge(logged, on=key, how="outer", validate="one_to_one", indicator=True)
+    if not (out._merge == "both").all() or not (out.gen_tokens == out.cot_tokens).all():
+        raise SystemExit(f"{RESTART_RUN}: the analysed samples do not match the logs")
+    for c in ("correct", "cot_correct", "extracted_correct", "truncated"):
+        out[c] = out[c].eq(True).astype(int)
+    out["fallback"] = out.fallback.astype("boolean").astype("Int64")
+    return out[RESTART_COLUMNS].sort_values(key)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--tag", default=DEFAULT_TAG)
     ap.add_argument("--out", type=Path, default=RELEASED)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--parts", nargs="+", choices=PARTS, default=list(PARTS))
     args = ap.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    write_csv(cot_rows(args.tag), args.out / COT)
-    write_csv(replay_rows(args.tag), args.out / REPLAY)
-    write_csv(online_rows(args.tag, args.workers), args.out / ONLINE)
+    build = {
+        "cot": lambda: cot_rows(args.tag),
+        "replay": lambda: replay_rows(args.tag),
+        "online": lambda: online_rows(args.tag, args.workers),
+        "restart": lambda: restart_rows(args.tag),
+    }
+    for part in args.parts:
+        write_csv(build[part](), args.out / PARTS[part])
     # Computed from the files just written, not from memory, so a loss in the CSV would show.
     runinfo.write_json(args.out / EXPECTED, reproduce(load(args.out)))
-    for name in (COT, REPLAY, ONLINE, EXPECTED):
+    for name in (*PARTS.values(), EXPECTED):
         print(f"{args.out / name}: {(args.out / name).stat().st_size / 1024:.0f} KiB")
 
 

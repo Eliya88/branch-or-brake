@@ -1,4 +1,4 @@
-"""Reproduce the main table and the H1-H3 tests from the released logs. CPU only, no network.
+"""Reproduce the main table and the H1-H4 tests from the released logs. CPU only, no network.
 
     python -m bob.analysis.reproduce            # print the tables
     python -m bob.analysis.reproduce --check    # also compare with released/main_table.json
@@ -15,8 +15,11 @@ Majority@N are compared with the mean over all logged CoT samples.
 The Qwen3-8B rows are a transfer test (spec row 13): the thresholds tuned on R1-Distill, replayed
 on another model's logs. They are not part of H1-H3, which were fixed for R1-Distill.
 
-`--regrade` downloads MATH-500 and AIME from the Hugging Face Hub at the pinned revisions and
-grades the released CoT and online answers again. The replay file has no answers, only
+Brake + Restart (H4, docs/freeze2.md) has its own test set, the 2025-2026 contests, and runs through
+the frozen `bob.analysis.restart.analyse`.
+
+`--regrade` downloads MATH-500, AIME and the contests from the Hugging Face Hub at the pinned
+revisions and grades the released CoT and online answers again. The replay file has no answers, only
 per-problem means, so it is not regraded.
 """
 
@@ -35,9 +38,11 @@ from bob.analysis.h2_pooled import h2_tests, pool_cot, pool_runs
 from bob.analysis.h3_pareto import BASELINES, h3, online_tables
 from bob.analysis.p4_replay import majority_at_n
 from bob.analysis.p5_report import N_RESAMPLES, cot_table, h1_flags, method_table, paired_bootstrap
+from bob.analysis.restart import Sample, analyse
 
 RELEASED = Path(__file__).resolve().parents[3] / "released"
 COT, REPLAY, ONLINE = "cot.csv.gz", "replay.csv.gz", "online.csv.gz"
+RESTART = "restart.csv.gz"
 EXPECTED = "main_table.json"
 BENCHMARKS = ("math500", "aime")
 # Transfer test on a second model: logs and replays only, no online runs, not in H1-H3.
@@ -66,11 +71,12 @@ Released = dict[str, pd.DataFrame]
 
 
 def load(root: Path = RELEASED) -> Released:
-    """The three released tables. An empty answer means no answer was found."""
-    text = {"problem_id": str, "extracted": str, "answer": str}
+    """The released tables. An empty answer means no answer was found."""
+    text = {"problem_id": str, "extracted": str, "answer": str, "cot_answer": str}
     out = {}
-    for name in (COT, REPLAY, ONLINE):
-        df = pd.read_csv(root / name, dtype=text, keep_default_na=False, na_values={"level": [""]})
+    blank = {"level": [""], "fallback": [""]}
+    for name in (COT, REPLAY, ONLINE, RESTART):
+        df = pd.read_csv(root / name, dtype=text, keep_default_na=False, na_values=blank)
         out[name] = df
     return out
 
@@ -115,6 +121,39 @@ def _row(
         "d_tokens_rel": r["d_tokens_rel"],
         "d_tokens_rel_ci95": r["d_tokens_rel_ci95"],
     }
+
+
+def restart_report(data: Released, n_resamples: int = N_RESAMPLES) -> dict[str, Any]:
+    """The H4 report of `bob.analysis.restart`, from the released samples."""
+    df = data[RESTART]
+    braked: dict[str, list[Sample]] = {}
+    cot: dict[str, list[Sample]] = {}
+    logged = []
+    for r in df.to_dict("records"):
+        pid = r["problem_id"]
+        fallback = None if pd.isna(r["fallback"]) else bool(r["fallback"])
+        braked.setdefault(pid, []).append(
+            Sample(r["answer"] or None, bool(r["correct"]), r["tokens"], fallback)
+        )
+        cot.setdefault(pid, []).append(
+            Sample(r["cot_answer"] or None, bool(r["cot_correct"]), r["gen_tokens"], fallback)
+        )
+        logged.append(
+            {**r, "extracted": r["extracted"] or None, "correct": bool(r["extracted_correct"])}
+        )
+    majority = majority_at_n(logged, range(1, min(len(v) for v in braked.values()) + 1))
+    report = {"n_problems": len(braked), "n_samples": len(df)}
+    report |= analyse(braked, cot, majority, n_resamples=n_resamples)
+    report["by_contest"] = {
+        g: analyse(
+            {q: v for q, v in braked.items() if q.startswith(g + "/")},
+            {q: v for q, v in cot.items() if q.startswith(g + "/")},
+            {n: t[t.index.str.startswith(g + "/")] for n, t in majority.items()},
+            n_resamples=1,  # only the means are reported
+        )["table"]
+        for g in sorted({pid.split("/")[0] for pid in braked})
+    }
+    return report
 
 
 def reproduce(data: Released, n_resamples: int = N_RESAMPLES) -> dict[str, Any]:
@@ -202,6 +241,7 @@ def reproduce(data: Released, n_resamples: int = N_RESAMPLES) -> dict[str, Any]:
         },
         "h3": {"benchmarks": h3_out, "supported": all(r["supported"] for r in h3_out.values())},
         "brake_vs_deer": brake_vs_deer,
+        "h4": restart_report(data, n_resamples),
     }
 
 
@@ -227,10 +267,15 @@ def regrade(data: Released, workers: int) -> dict[str, dict[str, int]]:
     from bob.data.loaders import load as load_dataset
     from bob.grading.grader import Grader
 
-    gold = {b: {p.problem_id: p.gold for p in load_dataset(d)} for b, d in DATASETS.items()}
+    sets = {**DATASETS, "contests": "contests"}
+    gold = {b: {p.problem_id: p.gold for p in load_dataset(d)} for b, d in sets.items()}
+    contests = data[RESTART].assign(benchmark="contests", correct=data[RESTART].extracted_correct)
     out = {}
-    for name, col in ((COT, "extracted"), (ONLINE, "answer")):
-        df = data[name]
+    for name, col, df in (
+        (COT, "extracted", data[COT]),
+        (ONLINE, "answer", data[ONLINE]),
+        (RESTART, "extracted", contests),
+    ):
         # `extracted` is the inside of the last box. The online answer keeps its box.
         wrap = "\\boxed{%s}" if col == "extracted" else "%s"
         pairs = [
@@ -242,6 +287,29 @@ def regrade(data: Released, workers: int) -> dict[str, dict[str, int]]:
         changed = sum(x != bool(y) for x, y in zip(got, df.correct, strict=True))
         out[name] = {"n": len(df), "changed": changed}
     return out
+
+
+def restart_markdown(r: dict[str, Any]) -> list[str]:
+    names = {
+        "majority@1": "CoT",
+        "brake": "Brake only (ours)",
+        "restart": "Brake + Restart (ours)",
+        "restart_on_cot": "Same rule on full CoT",
+        **{f"majority@{n}": f"Majority@{n}" for n in (2, 3, 4)},
+    }
+    lines = [
+        f"### 2025-2026 contests, {r['n_problems']} problems, {r['n_samples']} samples",
+        "",
+        "| Method | Accuracy | Mean tokens | Tokens vs CoT |",
+        "|---|---|---|---|",
+    ]
+    for key, name in names.items():
+        t = r["table"][key]
+        lines.append(
+            f"| {name} | {100 * t['accuracy']:.1f}% | {t['tokens']:,.0f} "
+            f"| {t['tokens_vs_cot']:.2f}x |"
+        )
+    return [*lines, ""]
 
 
 def markdown(result: dict[str, Any]) -> str:
@@ -265,6 +333,7 @@ def markdown(result: dict[str, Any]) -> str:
                 f"| {100 * r['accuracy']:.1f}% | {r['tokens']:,.0f} | {d_acc} | {d_tok} |"
             )
         lines.append("")
+    lines += restart_markdown(result["h4"])
     h1, h2, h3_ = result["h1"], result["h2"], result["h3"]
 
     def verdict(r: dict[str, Any]) -> str:
@@ -290,6 +359,12 @@ def markdown(result: dict[str, Any]) -> str:
         ),
         f"- H3 {verdict(h3_)}: baselines that dominate Branch-or-Brake: {dom}",
     ]
+    h4 = result["h4"]
+    lines.append(
+        f"- H4 {'supported' if h4['H4_supported'] else 'not supported'}: Brake + Restart on "
+        f"{h4['n_problems']} contest problems, accuracy {ci(h4['H4a_vs_brake'])} vs brake only, "
+        f"{ci(h4['H4b_vs_majority_equal_tokens'])} vs Majority@N at equal tokens"
+    )
     lines += [
         f"- Replayed brake vs DEER on {TITLES[b]}: accuracy {ci(r)}, "
         f"tokens {100 * r['d_tokens_rel']:+.1f}%"
